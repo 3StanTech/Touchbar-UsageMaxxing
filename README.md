@@ -64,10 +64,10 @@ This is an unofficial project, not affiliated with or endorsed by Anthropic or O
 
 ## Terminal statusline (optional)
 
-The same reader works as a statusline for Claude Code (and the Grok CLI). Under Claude Code, its own usage reports then keep the Touch Bar fresher. In `~/.claude/settings.json`:
+The same reader works as a statusline for Claude Code (and the Grok CLI). Under Claude Code, its own usage reports then keep the Touch Bar fresher. `install.sh` links it at `~/.local/bin/usage-touchbar-statusline`, a space-free path that follows this folder (run `./install.sh` again after moving it). In `~/.claude/settings.json`:
 
 ```json
-"statusLine": { "type": "command", "command": "/ABSOLUTE/PATH/TO/Touchbar-UsageMaxxing/statusline/statusline.sh" }
+"statusLine": { "type": "command", "command": "~/.local/bin/usage-touchbar-statusline" }
 ```
 
 ## Build only

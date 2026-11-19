@@ -9,6 +9,8 @@ LAUNCHER="${APP}/Contents/Library/LoginItems/UsageTouchBarLauncher.app/Contents/
 PLIST="${HOME}/Library/LaunchAgents/${LABEL}.plist"
 DOMAIN="gui/$(id -u)"
 UI_RECORD="${HOME}/Library/Application Support/UsageTouchBar/ui-instance.json"
+# A space-free path terminal status lines can call (Claude Code, Grok CLI); it follows this folder.
+STATUSLINE_LINK="${HOME}/.local/bin/usage-touchbar-statusline"
 
 # Empty output, not a failure, when the agent is not loaded (pipefail would otherwise end the script).
 loaded_program() { launchctl print "${DOMAIN}/${LABEL}" 2>/dev/null | awk -F' = ' '/^\tprogram = /{print $2; exit}' || true; }
@@ -55,6 +57,7 @@ if [[ "${1:-}" == --uninstall ]]; then
  stop_ui
  rm -f "$PLIST"
  rm -rf "$APP"
+ [[ "$(readlink "$STATUSLINE_LINK" 2>/dev/null)" == "${ROOT}/statusline/statusline.sh" ]] && rm -f "$STATUSLINE_LINK"
  print 'Removed UsageTouchBar.'
  exit 0
 fi
@@ -153,5 +156,8 @@ if ! swap; then
  exit 1
 fi
 rm -rf "$RECOVERY"
+mkdir -p "${STATUSLINE_LINK:h}"
+ln -sfn "${ROOT}/statusline/statusline.sh" "$STATUSLINE_LINK"
 print "Installed ${APP}. Its launcher starts at login and opens the Touch Bar strip when Claude, Codex or Grok work starts; Quit keeps it closed until new work or a manual open."
 print "It reads usage through ${ROOT}/statusline/statusline.sh, so keep this folder where it is (or run ./install.sh again after moving it)."
+print "Terminal status lines can call ${STATUSLINE_LINK}."
