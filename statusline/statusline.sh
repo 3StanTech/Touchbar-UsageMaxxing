@@ -1,33 +1,39 @@
 #!/usr/bin/env python3
 """Shared status line for Grok Build, Claude Code, and the Usage Touch Bar.
 
-Grok weekly percent is not on stdin. Fetch GET /v1/billing?format=credits
-(with include=usage) on a cache miss, an expired week, or a refresh tick.
+Grok shares a billing usage cache and request budget between the terminal
+statusline and Touch Bar.
 Claude 5h/7d prefer stdin rate_limits, then the OAuth usage API, then the
 cache those writes share with the Touch Bar. Never print a token.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import math
 import signal
+import shutil
 import argparse
 import ipaddress
 import fcntl
+import hashlib
 import os
 import re
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from ctypes import CDLL, POINTER, byref, c_char_p, c_int32, c_long, c_uint32, c_void_p
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from pathlib import Path
 
-CACHE_TTL_S = 60
 CLAUDE_CACHE_TTL_S = 60
 BAR_WIDTH = 10
 COMPACT_BAR_WIDTH = 8
@@ -57,6 +63,8 @@ ANSI_RGB = {
 
 
 def grok_home() -> Path:
+    if TEST_CONFIG is not None and TEST_CONFIG.get("grok_home"):
+        return Path(TEST_CONFIG["grok_home"])
     home = os.environ.get("GROK_HOME")
     return Path(home) if home else Path.home() / ".grok"
 
@@ -76,12 +84,14 @@ def project_dir() -> Path:
 
 
 TEST_CONFIG = None
+TEST_CONFIG_PATH = None
 REFRESH_REASON = "automatic"
 REQUESTS: dict = {}  # per-provider outcome of this call's acquisition request
 CACHE_ONLY = False
 SELECTED_PROVIDER = "all"
 OPERATION_END = None
 ATTEMPT = {}
+CLAUDE_ACTIVE_ACCOUNT = None
 CALLER = "touchbar"  # "statusline" for terminal status lines (any non-slots format)
 REQUEST_LOG_MAX_BYTES = 2_000_000
 
@@ -151,22 +161,28 @@ def parse_expiry(raw) -> datetime | None:
     except (ValueError, OverflowError):
         return None
 
-def load_token(home: Path) -> str | None:
+def valid_grok_token(token) -> bool:
+    return isinstance(token, str) and bool(re.fullmatch(r"[!-~]+", token))
+
+
+def grok_sign_in(home: Path) -> tuple[str | None, datetime | None]:
+    if TEST_CONFIG is not None and not TEST_CONFIG.get("grok_home"):
+        token = TEST_CONFIG.get("grok_token")
+        return (token if valid_grok_token(token) else None), None
     path = home / "auth.json"
     try:
-        data = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
-        return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None, None
     if not isinstance(data, dict):
-        return None
+        return None, None
     best_token = None
     best_exp = None
-    now = datetime.now(timezone.utc)
     for entry in data.values():
         if not isinstance(entry, dict):
             continue
         token = entry.get("key")
-        if not isinstance(token, str) or not token:
+        if not valid_grok_token(token):
             continue
         exp = parse_expiry(entry.get("expires_at"))
         if best_token is None:
@@ -178,9 +194,12 @@ def load_token(home: Path) -> str | None:
             continue
         if best_exp is None or exp > best_exp:
             best_token, best_exp = token, exp
-    if best_token and best_exp is not None and best_exp <= now - timedelta(hours=6):
-        return None
-    return best_token
+    return best_token, best_exp
+
+
+def grok_token_eligible(expiry, *, terminal):
+    grace = timedelta(hours=6) if terminal else timedelta()
+    return expiry is None or expiry > datetime.now(timezone.utc) - grace
 
 
 def parse_period_end(cfg: dict) -> datetime | None:
@@ -189,8 +208,10 @@ def parse_period_end(cfg: dict) -> datetime | None:
     return parse_expiry(raw)
 
 
-def usage_percent(cfg: dict) -> float | None:
+def usage_percent(cfg: dict, *, infer_empty_period: bool = True) -> float | None:
     pct = cfg.get("creditUsagePercent")
+    if isinstance(pct, bool):
+        return None
     if pct is None:
         products = cfg.get("productUsage")
         if isinstance(products, list) and products:
@@ -200,23 +221,20 @@ def usage_percent(cfg: dict) -> float | None:
                 if not isinstance(row, dict):
                     continue
                 raw = row.get("usagePercent")
-                if raw is None:
+                if isinstance(raw, bool):
                     continue
-                try:
-                    total += float(raw)
+                value = number(raw, None)
+                if value is not None:
+                    total += value
                     found = True
-                except (TypeError, ValueError):
-                    continue
             if found:
                 pct = total
     if pct is None:
-        if parse_period_end(cfg) is not None:
+        if infer_empty_period and parse_period_end(cfg) is not None:
             return 0.0
         return None
-    try:
-        return max(0.0, min(100.0, float(pct)))
-    except (TypeError, ValueError):
-        return None
+    value = number(pct, None)
+    return max(0.0, min(100.0, value)) if value is not None else None
 
 
 def grok_headers(token: str) -> dict:
@@ -271,7 +289,7 @@ def parse_account(subs_payload: dict | None) -> dict:
     trial_days = trial.get("trialDays")
     try:
         trial_days_n = int(trial_days) if trial_days is not None else 0
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         trial_days_n = 0
     trial_end = (
         unwrap_time(offer.get("offerEnd"))
@@ -294,33 +312,93 @@ def parse_account(subs_payload: dict | None) -> dict:
     }
 
 
-def fetch_weekly(token: str) -> dict | None:
-    credits = fetch_json(CREDITS_URL, token)
-    if not credits:
-        return None
-    subs = fetch_json(SUBS_URL, token)
-    cfg = cfg_of(credits)
-    pct = usage_percent(cfg)
-    if pct is None:
-        return None
-    end = parse_period_end(cfg)
-    account = parse_account(subs)
-    return {
-        "percent": pct,
-        "period_end": end.isoformat() if end else None,
-        "fetched_at": time.time(),
-        **account,
-    }
+def grok_cache_path() -> Path:
+    # Keep the existing Grok terminal cache and coordinate both readers on it.
+    return cache_file("statusline-weekly.json")
 
 
-def read_cache(path: Path) -> dict | None:
+def grok_percentage(raw):
+    value = number(raw, None)
+    return value if not isinstance(raw, bool) and value is not None and 0 <= value <= 100 else None
+
+
+def grok_week_end(cfg):
+    period = cfg.get("currentPeriod")
+    if not isinstance(period, dict) or period.get("type") != "USAGE_PERIOD_TYPE_WEEKLY":
+        return None
+    end = parse_expiry(period.get("end"))
+    now = datetime.now(timezone.utc)
+    return end if end is not None and now < end <= now + timedelta(days=7) else None
+
+
+def grok_credential_binding(token):
+    # A changed sign-in invalidates data even if the new token belongs to the
+    # same account. Persist only a digest of the high-entropy credential.
+    return hashlib.sha256(token.encode()).hexdigest() if token else None
+
+
+def fetch_grok_weekly(token, binding):
+    path = grok_cache_path()
+    started = time.time()
+    request = urllib.request.Request(CREDITS_URL, headers=grok_headers(token))
     try:
-        data = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
+        credits = request_json(request)
+    except urllib.error.HTTPError as exc:
+        note_http(exc)
+        error = {401: "sign_in_expired", 403: "access_denied", 429: "rate_limited"}.get(exc.code, "usage_unavailable")
+        server = retry_seconds(exc.headers.get("Retry-After") if exc.headers else None) if exc.code == 429 else 0
+        record_fetch_error(path, error, server or (60 if exc.code == 429 else 120), started, server)
+        exc.close()
         return None
-    if not isinstance(data, dict) or "percent" not in data:
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError, OSError) as exc:
+        record_fetch_error(path, transport_outcome(exc), 60, started)
         return None
-    return data
+
+    acquired = time.time()
+    cfg = cfg_of(credits)
+    end = grok_week_end(cfg)
+    percent = grok_percentage(cfg.get("creditUsagePercent")) if end is not None else None
+    legacy_end = parse_period_end(cfg)
+    legacy_percent = usage_percent(cfg)
+    if legacy_percent is None and percent is None and end is None:
+        record_fetch_error(path, "malformed_response", 60, started)
+        return None
+
+    source = "fixture" if TEST_CONFIG is not None else "grok_billing"
+    valid = percent is not None and end.timestamp() > time.time()
+    snapshot = {
+        "credential_binding": binding,
+        "terminal_percent": legacy_percent,
+        "terminal_period_end": legacy_end.isoformat() if legacy_end else None,
+        "percent": percent if valid else None,
+        "period_end": end.isoformat() if end else None,
+        "fetched_at": acquired,
+        "reading_at": acquired,
+        "partial": not valid,
+        "source": source,
+        "seven_day_fetched_at": acquired if valid else None,
+        "seven_day_observed_at": acquired if valid else None,
+        "seven_day_freshness_basis": "api_acquisition" if valid else "unknown",
+        "seven_day_reading_source": source,
+    }
+    ATTEMPT["complete_acquisition"] = valid
+    with cache_lock(path):
+        previous = read_json(path) or {}
+        if ("credential_binding" not in previous and grok_percentage(previous.get("percent")) is not None
+                and usage_percent(cfg, infer_empty_period=False) is None):
+            # Keep legacy terminal data until a reported measurement replaces it.
+            # The app still withholds the unbound record.
+            return previous
+        if (not valid and end is not None and previous.get("credential_binding") == binding
+                and parse_expiry(previous.get("period_end")) == end
+                and grok_percentage(previous.get("percent")) is not None):
+            # Retain the last measured aggregate for this account and week.
+            # A partial response does not refresh its age or resurrect attribution.
+            for field in ("percent", "fetched_at", "seven_day_fetched_at", "seven_day_observed_at",
+                          "seven_day_freshness_basis", "seven_day_reading_source"):
+                snapshot[field] = previous.get(field)
+        write_cache(path, snapshot)
+    return snapshot
 
 
 def write_cache(path: Path, data: dict) -> None:
@@ -352,35 +430,91 @@ def cache_lock(path: Path, *, blocking: bool = True):
         os.close(fd)
 
 
-def cache_stale(data: dict | None, *, ttl: int = CACHE_TTL_S) -> bool:
-    if not data:
-        return True
-    try:
-        fetched = float(data.get("fetched_at") or 0)
-    except (TypeError, ValueError):
-        return True
-    if (time.time() - fetched) >= ttl:
-        return True
-    now = datetime.now(timezone.utc)
-    for key in ("period_end", "five_hour_end"):
-        end = parse_expiry(data.get(key))
-        if end is not None and end <= now:
-            return True
-    return False
+def grok_terminal_account(token, binding) -> dict:
+    if not SUBS_URL:
+        return {}
+    path = cache_file("statusline-grok-subscription.json")
+    # App billing and terminal account metadata have different request budgets.
+    # Only terminal output needs this call, even when it reuses an app reading.
+    with cache_lock(path, blocking=False) as acquired:
+        cached = read_json(path) or {}
+        same_sign_in = cached.get("credential_binding") == binding
+        account = cached.get("account", {}) if same_sign_in else {}
+        if not acquired or (same_sign_in and time.time() - number(cached.get("checked_at")) < 60):
+            return account if isinstance(account, dict) else {}
+        payload = fetch_json(SUBS_URL, token)
+        if payload is not None:
+            account = parse_account(payload)
+        write_cache(path, {"credential_binding": binding, "checked_at": time.time(), "account": account})
+        return account if isinstance(account, dict) else {}
 
 
-def weekly_snapshot(home: Path, trigger: str) -> dict | None:
-    cache_path = cache_file("statusline-weekly.json")
-    cached = read_cache(cache_path)
-    should_fetch = trigger == "refresh_interval" or cache_stale(cached)
-    if should_fetch:
-        token = load_token(home)
-        if token:
-            fresh = fetch_weekly(token)
-            if fresh:
-                write_cache(cache_path, fresh)
-                return fresh
-    return cached
+def grok_server_backoff(meta):
+    # Retry-After may apply across credentials. Local failure state belongs
+    # to the sign-in that produced it.
+    return {key: meta[key] for key in ("server_retry_at", "server_retry_basis") if key in meta}
+
+
+def grok_refresh_state(meta, cached, binding):
+    # Older refresh files kept their binding on the usage snapshot.
+    if meta.get("credential_binding", cached.get("credential_binding")) != binding:
+        return grok_server_backoff(meta)
+    return meta
+
+
+def grok_weekly_snapshot(home: Path, *, terminal: bool = False, trigger: str = "state") -> dict:
+    token, expiry = grok_sign_in(home)
+    binding = grok_credential_binding(token)
+    eligible = token is not None and grok_token_eligible(expiry, terminal=terminal)
+    path = grok_cache_path()
+    cached = read_json(path) or {}
+    unbound = "credential_binding" not in cached
+    # Keep the old terminal cache cadence while an unbound reading is fresh.
+    end = parse_expiry(cached.get("period_end"))
+    fresh_legacy = (unbound and cached.get("percent") is not None and
+                    time.time() - number(cached.get("fetched_at")) < 60 and
+                    (end is None or end > datetime.now(timezone.utc)))
+
+    def fetch():
+        ATTEMPT["credential_source"] = "fixture" if TEST_CONFIG is not None else "grok_auth_file"
+        return fetch_grok_weekly(token, binding)
+
+    if eligible and not (terminal and fresh_legacy and trigger != "refresh_interval"):
+        cached = provider_snapshot("grok", fetch, credential_binding=binding) or {}
+    elif not terminal:
+        note_request("grok", False)
+
+    if terminal and "credential_binding" not in cached:
+        # Older terminal cache records can still render in the legacy statusline.
+        return cached
+
+    if not terminal:
+        # Order this observation with app cache reads, using the same
+        # snapshot that will be checked against the current sign-in.
+        read_at = time.clock_gettime(time.CLOCK_MONOTONIC)
+        cached = read_json(path) or {}
+    current_token, current_expiry = grok_sign_in(home)
+    current_binding = grok_credential_binding(current_token)
+    if not current_token or not grok_token_eligible(current_expiry, terminal=terminal):
+        if terminal:
+            return {}
+        note_request("grok", False)
+        return {"error": "sign_in_required", "sign_in_changed": True, "sign_in_unavailable": True,
+                "sign_in_configured": current_token is not None, "read_at": read_at}
+    changed = current_binding != binding
+    if changed and not terminal:
+        note_request("grok", False)
+    if (terminal and changed) or cached.get("credential_binding") != current_binding:
+        return {} if terminal else {"credential_binding": current_binding, "sign_in_changed": True, "read_at": read_at}
+
+    if terminal:
+        account = grok_terminal_account(token, binding) if cached.get("terminal_percent") is not None else {}
+        current_token, current_expiry = grok_sign_in(home)
+        if current_token != token or not grok_token_eligible(current_expiry, terminal=True):
+            return {}
+        return {**cached, **account, "percent": cached.get("terminal_percent"),
+                "period_end": cached.get("terminal_period_end")}
+    return {**cached, "read_at": read_at, "sign_in_changed": changed}
 
 
 def load_codex_auth() -> tuple[str, str] | None:
@@ -460,14 +594,21 @@ def record_fetch_error(path: Path, error: str, wait: int, started_at: float, ser
             failures = min(5, max(0, int(number(meta.get("rate_limit_failures")))) + 1)
             meta.update(recovery_state="recovering", recovery_successes=0, rate_limit_failures=failures)
             wait = max(wait, recovery_spacing(failures))
-    deadline = max(number(current.get("retry_at")), number(meta.get("server_retry_at")), time.time() + max(1, wait))
+    grok = path.name == "statusline-weekly.json"
+    previous_retry = meta.get("retry_at") if grok else current.get("retry_at")
+    if grok and current.get("credential_binding") == meta.get("credential_binding"):
+        previous_retry = max(number(previous_retry), number(current.get("retry_at")))
+    deadline = max(number(previous_retry), number(meta.get("server_retry_at")), time.time() + max(1, wait))
     meta["next_attempt_at"] = max(number(meta.get("next_attempt_at")), deadline)
     meta["current_failure"] = ATTEMPT["outcome"]
     # Only a real Retry-After > 0 is server authority. Reader-chosen spacing
     # stays in retry_at/recovery_next_at, which a manual refresh may bypass.
     if server > 0:
         meta.update(server_retry_at=max(number(meta.get("server_retry_at")), time.time() + server), server_retry_basis="retry_after")
+    if grok:
+        meta.update(error=error, error_at=time.time(), retry_at=deadline)
     write_cache(meta_path, meta)
+    if grok: return
     with cache_lock(path, blocking=False) as acquired:
         if not acquired: return
         current = read_json(path) or {}
@@ -579,12 +720,18 @@ def request_json(req, timeout=FETCH_TIMEOUT_S):
     seconds = min(timeout, remaining_budget())
     if seconds <= 0: raise OperationBudget("operation budget")
     with bounded_operation(seconds):
-        opener = urllib.request.build_opener(NoTestRedirect)
+        handlers = [NoTestRedirect]
+        if TEST_CONFIG is not None:
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
         with opener.open(req, timeout=seconds) as resp:
             ATTEMPT["http_status"] = resp.status
             raw = resp.read(65537)
             if len(raw) > 65536: raise ValueError("response size")
-            data = json.loads(raw)
+            try:
+                data = json.loads(raw)
+            except RecursionError as exc:
+                raise ValueError("response nesting") from exc
             if not isinstance(data, dict): raise ValueError("response shape")
             return data
 
@@ -626,8 +773,12 @@ def fetch_codex_weekly(access: str, account: str) -> dict | None:
         note_http(exc)
         error = {401: "sign_in_expired", 403: "access_denied", 429: "rate_limited"}.get(exc.code, "usage_unavailable")
         server = retry_seconds(exc.headers.get("Retry-After") if exc.headers else None) if exc.code == 429 else 0
-        record_fetch_error(path, error, (server or 60) if exc.code == 429 else 120, started_at, server)
         exc.close()
+        if exc.code == 401:
+            recovered = codex_app_server_windows(account)
+            if recovered:
+                return recovered
+        record_fetch_error(path, error, (server or 60) if exc.code == 429 else 120, started_at, server)
         return None
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError, OSError) as exc:
         ATTEMPT["outcome"] = transport_outcome(exc)
@@ -637,11 +788,11 @@ def fetch_codex_weekly(access: str, account: str) -> dict | None:
         record_fetch_error(path, "usage_unavailable", 60, started_at)
         return None
     five, weekly = split_codex_windows(payload)
-    if five is None and weekly is None:
-        record_fetch_error(path, "usage_unavailable", 60, started_at)
-        return None
     five_pct, five_end = codex_window_fields(five)
     week_pct, week_end = codex_window_fields(weekly)
+    for kind, raw, percent in (("five_hour", five, five_pct), ("seven_day", weekly, week_pct)):
+        if percent is None:
+            ATTEMPT.setdefault("window_reasons", {})[kind] = "missing_window" if raw is None else "invalid_percent_or_reset"
     if five_pct is None and week_pct is None:
         record_fetch_error(path, "usage_unavailable", 60, started_at)
         return None
@@ -653,7 +804,182 @@ def fetch_codex_weekly(access: str, account: str) -> dict | None:
         "five_hour_end": five_end,
         "fetched_at": time.time(),
         "plan": plan if isinstance(plan, str) else None,
+        "active_account": account_binding(account),
     }
+
+
+def native_codex():
+    # Use the native client so argv[0] can distinguish this read from a user
+    # starting a CLI session. An npm shim would launch a child named codex.
+    from_path = shutil.which("codex")
+    if from_path:
+        command = Path(from_path).resolve()
+        if command.suffix == ".js":
+            triple = "aarch64-apple-darwin" if os.uname().machine == "arm64" else "x86_64-apple-darwin"
+            package = "@openai/codex-darwin-" + ("arm64" if triple.startswith("aarch64") else "x64")
+            command = command.parent.parent / "node_modules" / package / "vendor" / triple / "bin/codex"
+        try:
+            with command.open("rb") as stream:
+                if stream.read(4) in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+                    return command
+        except OSError:
+            pass
+    bundled = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex")
+    return bundled if bundled.is_file() else None
+
+
+def codex_readonly_credential(access, account):
+    # The managed client may proactively rotate near expiry. This integration
+    # only reads, so require a current token for the same workspace with room
+    # well beyond the client's refresh window.
+    try:
+        payload = access.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        return (isinstance(claims, dict) and number(claims.get("exp")) > time.time() + 3600
+                and (claims.get("https://api.openai.com/auth") or {}).get("chatgpt_account_id") == account)
+    except (IndexError, AttributeError, ValueError):
+        return False
+
+
+def codex_readonly_auth(access, account):
+    stored = read_json(codex_home() / "auth.json") or {}
+    tokens = stored.get("tokens")
+    if stored.get("auth_mode") != "chatgpt" or not isinstance(tokens, dict):
+        return None
+    if tokens.get("access_token") != access or tokens.get("account_id") != account:
+        return None
+    id_token = tokens.get("id_token")
+    last_refresh = stored.get("last_refresh")
+    if not isinstance(id_token, str) or not id_token or not codex_readonly_credential(access, account):
+        return None
+    if not isinstance(last_refresh, str) or parse_expiry(last_refresh) is None:
+        return None
+    # Pass only the current access grant and account metadata to the temporary
+    # file store. The isolated server cannot renew the real Codex sign-in.
+    return {"auth_mode": "chatgpt", "last_refresh": last_refresh, "tokens": {
+        "access_token": access, "id_token": id_token, "account_id": account, "refresh_token": "",
+    }}
+
+
+def read_codex_app_server(command, account, *, env=None):
+    budget = min(8, remaining_budget() - .5)
+    if budget <= 0:
+        return None
+    proc = subprocess.Popen(["usage-touchbar-rate-limits", "app-server", "--stdio",
+                             "-c", 'cli_auth_credentials_store="file"',
+                             "-c", 'chatgpt_base_url="https://chatgpt.com/backend-api"',
+                             "-c", "analytics.enabled=false"],
+                            executable=command, cwd="/", env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL)
+    try:
+        with bounded_operation(budget):
+            def rpc(method, request_id=None, params=None):
+                request = {"method": method}
+                if request_id is not None:
+                    request["id"] = request_id
+                if params is not None:
+                    request["params"] = params
+                proc.stdin.write(json.dumps(request).encode() + b"\n")
+                proc.stdin.flush()
+                if request_id is None:
+                    return None
+                for _ in range(64):
+                    line = proc.stdout.readline(65537)
+                    if not line or len(line) > 65536:
+                        break
+                    response = json.loads(line)
+                    if isinstance(response, dict) and response.get("id") == request_id and "method" not in response:
+                        return response.get("result")
+                return None
+
+            if not isinstance(rpc("initialize", 1, {"clientInfo": {"name": "usage_touchbar", "version": "1"}}), dict):
+                return None
+            rpc("initialized")
+            active = rpc("account/read", 2, {"refreshToken": False})
+            profile = active.get("account") if isinstance(active, dict) else None
+            if not isinstance(profile, dict) or profile.get("type") != "chatgpt":
+                return None
+            result = rpc("account/rateLimits/read", 3, {"excludeResetCreditDetails": True})
+            acquired = time.time()
+            if not isinstance(result, dict) or result.get("accountId") != account:
+                return None
+            buckets = result.get("rateLimitsByLimitId")
+            bucket = buckets.get("codex") if isinstance(buckets, dict) else result.get("rateLimits")
+            if not isinstance(bucket, dict) or bucket.get("limitId") not in (None, "codex"):
+                return None
+            windows = {}
+            for key in ("primary", "secondary"):
+                row = bucket.get(key)
+                if isinstance(row, dict) and type(row.get("windowDurationMins")) is int:
+                    duration = row["windowDurationMins"]
+                    if duration in windows:
+                        return None
+                    windows[duration] = codex_window_fields({"used_percent": row.get("usedPercent"), "reset_at": row.get("resetsAt")})
+            five, five_end = windows.get(300, (None, None))
+            week, week_end = windows.get(10080, (None, None))
+            if five is None or week is None:
+                return None
+            return {"five_hour_percent": five, "five_hour_end": five_end, "percent": week,
+                    "period_end": week_end, "fetched_at": acquired, "active_account": account_binding(account),
+                    "source": "codex_app_server"}
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=.2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        with suppress(OSError):
+            proc.stdin.close()
+        proc.stdout.close()
+
+
+def codex_app_server_windows(account):
+    if not account:
+        return None
+    current = load_codex_auth()
+    if not current or current[1] != account:
+        return None
+    try:
+        if TEST_CONFIG is not None:
+            command = TEST_CONFIG.get("codex_app_server")
+            if not command:
+                return None
+            result = read_codex_app_server(command, account)
+        else:
+            auth = codex_readonly_auth(*current)
+            command = native_codex() if auth else None
+            if not command:
+                return None
+            with tempfile.TemporaryDirectory(prefix="usage-touchbar-codex-") as runtime:
+                write_cache(Path(runtime) / "auth.json", auth)
+                env = {"CODEX_HOME": runtime, "PATH": os.defpath, "TMPDIR": runtime}
+                result = read_codex_app_server(command, account, env=env)
+    except (OSError, ValueError, RecursionError) as error:
+        ATTEMPT["app_server_outcome"] = "app_server_timeout" if isinstance(error, TimeoutError) else "app_server_failed"
+        return None
+    if result and load_codex_auth() == current:
+        ATTEMPT["app_server_outcome"] = "account_matched"
+        return result
+    ATTEMPT["app_server_outcome"] = "unverified_account_or_windows"
+    return None
+
+
+WINDOW_DURATION = {"five_hour": 5 * 3600, "seven_day": 7 * 86400}
+ACQUISITION_BASES = {"api_acquisition", "desktop_acquisition", "app_server_acquisition"}
+
+
+def account_binding(*identifiers):
+    if not all(isinstance(value, str) and value for value in identifiers):
+        return None
+    return hashlib.sha256("\0".join(identifiers).encode()).hexdigest()
+
+
+def window_keys(window, pct_key, end_key):
+    return (pct_key, end_key, *(window + "_" + suffix for suffix in (
+        "fetched_at", "observed_at", "freshness_basis", "reading_source", "account", "reset_acquired_at",
+    )))
 
 
 WINDOW_FIELDS = (("seven_day", "percent", "period_end"), ("five_hour", "five_hour_percent", "five_hour_end"))
@@ -672,17 +998,18 @@ def window_fresh(snap, window, interval, now=None):
     stamp = number(snap.get(window + "_fetched_at"))
     end = parse_expiry(snap.get(end_key))
     pct = number(snap.get(pct_key), None)
-    return (pct is not None and not isinstance(snap.get(pct_key), bool) and 0 <= pct <= 100 and snap.get(window + "_freshness_basis") == "api_acquisition"
+    return (pct is not None and not isinstance(snap.get(pct_key), bool) and 0 <= pct <= 100 and snap.get(window + "_freshness_basis") in ACQUISITION_BASES
             and stamp > 0 and 0 <= now - stamp <= interval + 5
-            and end is not None and end.timestamp() > now)
+            and (end.timestamp() > now if end is not None else snap.get(window + "_freshness_basis") == "desktop_acquisition"))
 
 
-def poll_interval(snap, meta=None):
+def poll_interval(snap, meta=None, *, provider=None):
     meta = meta or {}
     now = time.time()
     known = []
     high = False
-    for window, pct_key, _ in WINDOW_FIELDS:
+    windows = WINDOW_FIELDS[:1] if provider == "grok" else WINDOW_FIELDS
+    for window, pct_key, _ in windows:
         fresh = window_fresh(snap, window, 30 if meta.get("poll_interval_seconds") == 30 else 60, now)
         known.append(fresh)
         if fresh and number(snap.get(pct_key)) >= (88 if window == "five_hour" else 97): high = True
@@ -695,7 +1022,8 @@ def provider_deadline(snap, meta, interval):
     # Budget covers automatic callers even with partial/unknown native windows.
     due = number(meta.get("next_attempt_at"))
     valid = [number(snap.get(w + "_fetched_at")) for w, _, _ in WINDOW_FIELDS
-             if snap.get(w + "_freshness_basis") == "api_acquisition" and 0 < number(snap.get(w + "_fetched_at")) <= time.time()]
+             if snap.get(w + "_freshness_basis") in ("api_acquisition", "app_server_acquisition")
+             and 0 < number(snap.get(w + "_fetched_at")) <= time.time()]
     has_error = bool(snap.get("error") or meta.get("current_failure"))
     if valid and not has_error:
         due = max(due, min(valid) + interval)
@@ -709,15 +1037,29 @@ def provider_deadline(snap, meta, interval):
 def merge_acquisition(path, fresh, started):
     with cache_lock(path):
         current = read_json(path) or {}
+        binding = fresh.get("active_account")
         for window, pct_key, end_key in WINDOW_FIELDS:
-            if fresh.get(pct_key) is None: continue
-            # A report arriving during HTTP wins only its own window.
-            if current.get(window + "_reading_source") == "claude_native" and number(current.get(window + "_observed_at")) >= started:
+            keys = window_keys(window, pct_key, end_key)
+            previous = current.get(window + "_account")
+            if binding and previous and binding != previous:
+                for key in keys: current.pop(key, None)
+            if fresh.get(pct_key) is None:
                 continue
-            for key in (pct_key, end_key, window + "_fetched_at", window + "_observed_at", window + "_freshness_basis", window + "_reading_source"):
+            # An unverified terminal receipt has no acquisition timestamp. Retain
+            # the existing race protection only for unbound legacy observations.
+            if (not binding and not previous
+                    and current.get(window + "_reading_source") == "claude_native"
+                    and number(current.get(window + "_observed_at")) >= started):
+                continue
+            if number(current.get(window + "_fetched_at")) > number(fresh.get(window + "_fetched_at")):
+                continue
+            for key in keys:
                 current[key] = fresh.get(key)
-        current.update({k:v for k,v in fresh.items() if k in ("source", "credential_source", "plan", "fetched_at")})
-        for key in ("error", "error_at", "retry_at"): current.pop(key, None)
+        current.update({k: v for k, v in fresh.items() if k in (
+            "source", "credential_source", "plan", "fetched_at", "active_account",
+        )})
+        for key in ("error", "error_at", "retry_at"):
+            current.pop(key, None)
         write_cache(path, current)
     return current
 
@@ -755,6 +1097,11 @@ def recovery_interval(meta):
     return recovery_spacing(max(0, min(5, int(number(meta.get("rate_limit_failures"), 1)))))
 
 
+def recorded_attempts(meta):
+    history = meta.get("attempts")
+    return [attempt for attempt in history if isinstance(attempt, dict)] if isinstance(history, list) else []
+
+
 def trusted_server_retry(meta):
     """Rebuild a server_retry_at the pre-2026-10-17 reader wrote from its own spacing.
 
@@ -762,9 +1109,10 @@ def trusted_server_retry(meta):
     legacy: keep only what the latest HTTP 429's recorded Retry-After asked for.
     """
     if "server_retry_at" not in meta or meta.get("server_retry_basis") == "retry_after": return meta
-    limited = [a for a in meta.get("attempts") or [] if isinstance(a, dict) and a.get("http_status") == 429]
+    limited = [attempt for attempt in recorded_attempts(meta) if attempt.get("http_status") == 429]
     if not limited: return meta
-    asked = limited[-1].get("retry_after") or {}
+    asked = limited[-1].get("retry_after")
+    asked = asked if isinstance(asked, dict) else {}
     until = (number(limited[-1].get("completed_at")) + number(asked.get("seconds")) if "seconds" in asked
              else number(asked.get("date")))
     meta = dict(meta)
@@ -775,7 +1123,7 @@ def trusted_server_retry(meta):
 
 def last_attempt_start(meta):
     # Latest start or finish, so the floor is never shorter than 60 s after a refusal (D22).
-    history = [max(number(a.get("started_at")), number(a.get("completed_at"))) for a in meta.get("attempts") or [] if isinstance(a, dict)]
+    history = [max(number(a.get("started_at")), number(a.get("completed_at"))) for a in recorded_attempts(meta)]
     return max([number(meta.get("last_attempt_started_at"))] + history)
 
 
@@ -847,11 +1195,14 @@ def note_request(name, attempted, deferred_by=None, deferred_until=None):
                       "deferred_by": deferred_by, "deferred_until": deferred_until}
 
 
-def provider_snapshot(name: str, fetch, *, force: bool = False) -> dict | None:
+def provider_snapshot(name: str, fetch, *, credential_binding: str | None = None) -> dict | None:
     global OPERATION_END, ATTEMPT
-    path = cache_file("statusline-" + name + "-weekly.json")
+    path = grok_cache_path() if name == "grok" else cache_file("statusline-" + name + "-weekly.json")
     note_request(name, False)
-    if CACHE_ONLY: return read_json(path)
+    if name == "claude":
+        observe_claude_desktop(path)
+    if CACHE_ONLY:
+        return read_json(path)
     with cache_lock(path.with_name(path.name + ".fetch"), blocking=False) as acquired:
         if not acquired:
             note_request(name, False, "fetch_in_progress")
@@ -861,9 +1212,16 @@ def provider_snapshot(name: str, fetch, *, force: bool = False) -> dict | None:
         cached = read_json(path) or {}
         meta_path = path.with_name(path.name + ".refresh.json")
         meta = trusted_server_retry(read_json(meta_path) or {})
+        # A replacement sign-in gets its own local budget. Keep the actual
+        # snapshot until an acquisition succeeds, including unbound TUI data.
+        raw_cached = cached
+        if name == "grok":
+            meta = grok_refresh_state(meta, cached, credential_binding)
+            if cached.get("credential_binding") != credential_binding:
+                cached = {}
         if name == "claude": meta = normalize_recovery(meta, cached)
         now = time.time()
-        interval = poll_interval(cached, meta)
+        interval = poll_interval(cached, meta, provider=name)
         error = cached.get("error") or meta.get("current_failure")
         server = number(meta.get("server_retry_at"))
         if REFRESH_REASON == "manual":
@@ -881,28 +1239,35 @@ def provider_snapshot(name: str, fetch, *, force: bool = False) -> dict | None:
         if now < deadline:
             note_request(name, False, deferred_by, deadline)
             log_request(name, False, meta, cached, deferred_by, deadline)
-            return cached or None
+            return raw_cached or None
         note_request(name, True)
         meta["last_attempt_started_at"] = now
         meta["next_attempt_at"] = now + (30 if error else 5)
+        if name == "grok": meta["credential_binding"] = credential_binding
         if REFRESH_REASON == "manual": meta["next_manual_at"] = now + 5
         write_cache(meta_path, meta)
         began = time.monotonic()
-        OPERATION_END = began + 75
+        budget = 75 if name == "claude" else 10.5
+        OPERATION_END = began + budget
         ATTEMPT = {"started_at": now}
         try:
-            with bounded_operation(75): fresh = fetch()
+            with bounded_operation(budget): fresh = fetch()
         except OperationBudget:
             ATTEMPT["outcome"] = "operation_timeout"
             record_fetch_error(path, "budget_timeout", 60, now)
             fresh = None
         finally:
             OPERATION_END = None
-        current = read_json(path) or {}
+        if name == "claude" and not fresh:
+            observe_claude_desktop(path)
+        raw_current = read_json(path) or {}
+        current = raw_current
+        if name == "grok" and raw_current.get("credential_binding") != credential_binding:
+            current = {}
         meta = read_json(meta_path) or meta
         if name == "claude": meta = normalize_recovery(meta, current)
         if fresh:
-            interval = poll_interval(current, meta)
+            interval = poll_interval(current, meta, provider=name)
             meta["poll_interval_seconds"] = interval
             meta["next_attempt_at"] = time.time() + interval
             complete = ATTEMPT.get("complete_acquisition", False)
@@ -923,6 +1288,8 @@ def provider_snapshot(name: str, fetch, *, force: bool = False) -> dict | None:
                     meta["recovery_next_at"] = time.time() + recovery_interval(meta)
                     meta["next_attempt_at"] = max(meta["next_attempt_at"], meta["recovery_next_at"])
             elif name != "claude": meta.pop("rate_limit_failures", None)
+            if name == "grok":
+                for key in ("error", "error_at", "retry_at"): meta.pop(key, None)
             if number(meta.get("server_retry_at")) <= time.time():
                 for k in ("server_retry_at", "server_retry_basis"): meta.pop(k, None)
             ATTEMPT["outcome"] = "success" if complete else "partial_response"
@@ -947,7 +1314,7 @@ def provider_snapshot(name: str, fetch, *, force: bool = False) -> dict | None:
         meta["attempts"] = (history if isinstance(history, list) else [])[-19:] + [ATTEMPT]
         write_cache(meta_path, meta)
         log_request(name, True, meta, current)
-        return current or None
+        return raw_current or None
 
 def codex_weekly_snapshot(home: Path, trigger: str) -> dict | None:
     def fetch():
@@ -960,12 +1327,14 @@ def codex_weekly_snapshot(home: Path, trigger: str) -> dict | None:
         ATTEMPT["credential_source"] = "fixture" if TEST_CONFIG is not None else "codex_auth_file"
         fresh = fetch_codex_weekly(*auth)
         if fresh:
+            source = fresh.setdefault("source", "usage_api")
+            basis = "app_server_acquisition" if source == "codex_app_server" else "api_acquisition"
             for window, pct_key, _ in WINDOW_FIELDS:
                 if fresh.get(pct_key) is not None:
                     fresh.update({window + "_fetched_at": fresh["fetched_at"], window + "_observed_at": fresh["fetched_at"],
-                                  window + "_freshness_basis": "api_acquisition", window + "_reading_source": "usage_api"})
+                                  window + "_freshness_basis": basis, window + "_reading_source": source,
+                                  window + "_account": fresh.get("active_account"), window + "_reset_acquired_at": fresh["fetched_at"]})
             ATTEMPT["complete_acquisition"] = all(window_fresh(fresh, w, 60) for w, _, _ in WINDOW_FIELDS)
-            fresh["source"] = "usage_api"
             return merge_acquisition(path, fresh, started)
         return None
     return provider_snapshot("codex", fetch)
@@ -973,7 +1342,7 @@ def codex_weekly_snapshot(home: Path, trigger: str) -> dict | None:
 def read_json(path: Path) -> dict | None:
     try:
         data = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -1003,21 +1372,94 @@ def claude_keychain_blob() -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+@lru_cache(maxsize=1)
+def mac_code_signing():
+    frameworks = "/System/Library/Frameworks"
+    cf = CDLL(frameworks + "/CoreFoundation.framework/CoreFoundation")
+    security = CDLL(frameworks + "/Security.framework/Security")
+    pointer = POINTER(c_void_p)
+    for function, result, arguments in (
+        (cf.CFNumberCreate, c_void_p, (c_void_p, c_long, c_void_p)),
+        (cf.CFDictionaryCreate, c_void_p, (c_void_p, pointer, pointer, c_long, c_void_p, c_void_p)),
+        (cf.CFStringCreateWithCString, c_void_p, (c_void_p, c_char_p, c_uint32)),
+        (cf.CFRelease, None, (c_void_p,)),
+        (security.SecRequirementCreateWithString, c_int32, (c_void_p, c_uint32, pointer)),
+        (security.SecCodeCopyGuestWithAttributes, c_int32, (c_void_p, c_void_p, c_uint32, pointer)),
+        (security.SecCodeCheckValidity, c_int32, (c_void_p, c_uint32, c_void_p)),
+    ):
+        function.restype = result
+        function.argtypes = arguments
+    return cf, security
+
+
+def signed_claude_process(pid, identifier):
+    # Evaluate the running process's signature. A full static bundle scan
+    # can exceed the app's cache-only reader deadline with several sessions.
+    requirement = (f'anchor apple generic and identifier "{identifier}" '
+                   'and certificate leaf[subject.OU] = "Q6L2SF6YDW"')
+    try:
+        cf, security = mac_code_signing()
+        pid_key = c_void_p.in_dll(security, "kSecGuestAttributePid")
+    except (OSError, AttributeError, ValueError):
+        return False
+    number = cf.CFNumberCreate(None, 3, byref(c_int32(pid)))  # kCFNumberSInt32Type
+    expression = cf.CFStringCreateWithCString(None, requirement.encode(), 0x08000100)  # kCFStringEncodingUTF8
+    attributes = None
+    code = c_void_p()
+    rule = c_void_p()
+    try:
+        if not number or not expression:
+            return False
+        attributes = cf.CFDictionaryCreate(None, (c_void_p * 1)(pid_key.value),
+                                           (c_void_p * 1)(number), 1, None, None)
+        return bool(attributes
+                    and security.SecCodeCopyGuestWithAttributes(None, attributes, 0, byref(code)) == 0
+                    and security.SecRequirementCreateWithString(expression, 0, byref(rule)) == 0
+                    and security.SecCodeCheckValidity(code, 0, rule) == 0)
+    finally:
+        for reference in (rule.value, code.value, attributes, expression, number):
+            if reference:
+                cf.CFRelease(reference)
+
+
 def desktop_code_pids() -> list[int]:
     """This user's processes running desktop Claude's bundled Claude Code."""
-    prefix = str(Path.home() / "Library/Application Support/Claude/claude-code") + "/"
+    root = str(Path.home() / "Library/Application Support/Claude")
+    legacy_prefix = root + "/claude-code/"
+    bundled_prefix = root + "/claude-code-fixed/"
     try:
         rows = subprocess.check_output(
-            ["/bin/ps", "-axo", "pid=,uid=,comm="], text=True,
+            ["/bin/ps", "-axo", "pid=,ppid=,uid=,comm="], text=True,
             stderr=subprocess.DEVNULL, timeout=1,
         )
     except (OSError, subprocess.SubprocessError):
         return []
-    pids = []
+    processes = {}
     for row in rows.splitlines():
-        fields = row.strip().split(None, 2)
-        if len(fields) == 3 and fields[1] == str(os.getuid()) and fields[2].startswith(prefix) and fields[0].isdigit():
-            pids.append(int(fields[0]))
+        fields = row.split(None, 3)
+        if len(fields) == 4 and fields[0].isdigit() and fields[1].isdigit() and fields[2] == str(os.getuid()):
+            processes[int(fields[0])] = (int(fields[1]), fields[3])
+
+    pids = []
+    desktop_hosts = {}
+    for pid, (parent, executable) in processes.items():
+        if executable.startswith(legacy_prefix):
+            pids.append(pid)
+            continue
+        relative = executable.removeprefix(bundled_prefix)
+        if relative == executable or not re.fullmatch(r"[A-Za-z0-9_-]+/claude\.app/Contents/MacOS/claude", relative):
+            continue
+        # Claude Desktop can put a same-user helper between itself and Code.
+        # A folder name alone does not establish that Desktop launched it.
+        while parent in processes and parent > 1 and parent != pid:
+            next_parent, parent_executable = processes[parent]
+            if parent_executable.endswith("/Claude.app/Contents/MacOS/Claude"):
+                if parent not in desktop_hosts:
+                    desktop_hosts[parent] = signed_claude_process(parent, "com.anthropic.claudefordesktop")
+                if desktop_hosts[parent] and signed_claude_process(pid, "com.anthropic.claude-code"):
+                    pids.append(pid)
+                break
+            parent = next_parent
     return pids
 
 
@@ -1042,10 +1484,139 @@ def claude_desktop_oauth() -> list[dict]:
                 continue
             match = re.search(r"(?:^|\s)CLAUDE_CODE_OAUTH_TOKEN=([^\s]+)", env)
             if match:
-                found.append({"accessToken": match.group(1)})
+                oauth = {"accessToken": match.group(1)}
+                for field, name in (("accountUuid", "ACCOUNT"), ("organizationUuid", "ORGANIZATION")):
+                    identifier = re.search(r"(?:^|\s)CLAUDE_CODE_" + name + r"_UUID=([^\s]+)", env)
+                    if identifier:
+                        oauth[field] = identifier.group(1)
+                found.append(oauth)
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
     return found
+
+
+def bounded_json(path, maximum):
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(maximum + 1)
+        if len(raw) <= maximum:
+            value = json.loads(raw)
+            return value if isinstance(value, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
+
+
+def normalized_uuid(value):
+    try:
+        return str(uuid.UUID(value)) if isinstance(value, str) else None
+    except ValueError:
+        return None
+
+
+def claude_identity(oauth):
+    return (normalized_uuid(oauth.get("accountUuid")), normalized_uuid(oauth.get("organizationUuid"))) if oauth else (None, None)
+
+
+def claude_desktop_context():
+    if TEST_CONFIG is not None:
+        history = TEST_CONFIG.get("claude_desktop_history")
+        # Fixture identity evidence can change while the HTTP request is held.
+        context = read_json(TEST_CONFIG_PATH) or {}
+        account = normalized_uuid(context.get("claude_desktop_account"))
+        credentials = context.get("claude_credentials", [])
+        desktop_credentials = context.get("claude_desktop_credentials", [])
+    else:
+        desktop = Path.home() / "Library/Application Support/Claude"
+        history = desktop / "plan-usage-history.json"
+        if not history.is_file():
+            history = None
+        config = bounded_json(desktop / "config.json", 1024 * 1024) if history else {}
+        account = normalized_uuid(config.get("lastKnownAccountUuid"))
+        # Prefer the identity Claude Desktop passed to Code. When Code is
+        # closed, corroborate Desktop's account with the existing OAuth store.
+        desktop_credentials = claude_desktop_oauth() if account else []
+        credentials = ([(claude_keychain_blob() or {}).get("claudeAiOauth"), claude_file_oauth()]
+                       if not desktop_credentials else [])
+    identities = {claude_identity(row) for row in (desktop_credentials or credentials) if isinstance(row, dict)}
+    identities.discard((None, None))
+    if len(identities) != 1:
+        return None, None, None
+    identity = next(iter(identities))
+    binding = account_binding(*identity)
+    if history and identity[0] == account and binding:
+        return Path(history), identity[1], binding
+    # A direct OAuth record can establish its own account even when Desktop
+    # is signed into a different account or has no readable history.
+    return None, None, binding if not desktop_credentials else None
+
+
+def desktop_windows(path, org, now):
+    history = bounded_json(path, 512 * 1024)
+    if type(history.get("version")) is not int or history["version"] != 2 or not isinstance(history.get("samples"), list):
+        return {}
+    latest = {}
+    for sample in history["samples"]:
+        if not isinstance(sample, dict) or normalized_uuid(sample.get("org")) != org:
+            continue
+        stamp = sample.get("t")
+        values = sample.get("u")
+        if type(stamp) is not int or not (now - 30 * 86400) * 1000 <= stamp <= now * 1000 or not isinstance(values, dict):
+            continue
+        for window, key in (("five_hour", "fh"), ("seven_day", "sd")):
+            raw = values.get(key)
+            value = number(raw, None) if type(raw) in (int, float) else None
+            if value is not None and 0 <= value <= 100 and stamp / 1000 > latest.get(window, (0, None))[0]:
+                latest[window] = (stamp / 1000, value)
+    return latest
+
+
+def observe_claude_desktop(path):
+    global CLAUDE_ACTIVE_ACCOUNT
+    cached = read_json(path) or {}
+    history, org, binding = claude_desktop_context()
+    CLAUDE_ACTIVE_ACCOUNT = binding
+    # Cache observation must neither delay the reader behind another writer
+    # nor acquire the provider fetch lock.
+    samples = desktop_windows(history, org, time.time()) if history else {}
+    desktop_present = any(cached.get(window + "_reading_source") == "claude_desktop" for window in WINDOW_DURATION)
+    if not samples and not desktop_present:
+        return
+    with cache_lock(path, blocking=False) as locked:
+        if not locked:
+            return
+        current = read_json(path) or {}
+        before = current.copy()
+        now = time.time()
+        for window, pct_key, end_key in WINDOW_FIELDS:
+            previous = current.get(window + "_account")
+            keys = window_keys(window, pct_key, end_key)
+            if current.get(window + "_reading_source") == "claude_desktop" and (history is None or previous != binding):
+                for key in keys: current.pop(key, None)
+            elif previous and binding and previous != binding:
+                for key in keys: current.pop(key, None)
+            if window not in samples:
+                continue
+            stamp, value = samples[window]
+            if stamp <= number(current.get(window + "_fetched_at")):
+                continue
+            end = parse_expiry(current.get(end_key))
+            reset_anchor = number(current.get(window + "_reset_acquired_at"))
+            reset_proven = False
+            if end and binding == previous:
+                reset = end.timestamp()
+                begin = reset - WINDOW_DURATION[window]
+                reset_proven = now < reset and begin <= min(stamp, reset_anchor) <= max(stamp, reset_anchor) < reset
+            current.update(dict(zip(keys, (
+                value, end.isoformat() if reset_proven else None, stamp, stamp,
+                "desktop_acquisition", "claude_desktop", binding, reset_anchor if reset_proven else None,
+            ))))
+        if binding:
+            current["active_account"] = binding
+        elif desktop_present:
+            current.pop("active_account", None)
+        if current != before:
+            write_cache(path, current)
 
 
 def oauth_access(oauth: dict | None) -> str | None:
@@ -1170,7 +1741,7 @@ def claude_refresh_lock():
                 pass
 
 
-def renew_claude_terminal() -> str:
+def renew_claude_terminal(active_account=None) -> str:
     """Renew an expired terminal sign-in so the reader never depends on an
     open Claude Code session. Returns a non-secret outcome for diagnostics."""
     if TEST_CONFIG is not None and not TEST_CONFIG.get("claude_store_file"):
@@ -1181,6 +1752,8 @@ def renew_claude_terminal() -> str:
     oauth = (claude_keychain_blob() or {}).get("claudeAiOauth")
     if not isinstance(oauth, dict) or not oauth.get("refreshToken") or not oauth_expired(oauth):
         return "not_needed"
+    if active_account and account_binding(*claude_identity(oauth)) != active_account:
+        return "inactive_account"
     meta_path = cache_file("statusline-claude-renewal.json")
     meta = read_json(meta_path) or {}
     now = time.time()
@@ -1197,6 +1770,8 @@ def renew_claude_terminal() -> str:
         oauth = blob.get("claudeAiOauth")
         if not isinstance(oauth, dict) or not oauth.get("refreshToken"):
             return "not_needed"
+        if active_account and account_binding(*claude_identity(oauth)) != active_account:
+            return "inactive_account"
         if not oauth_expired(oauth):
             result, wait = "adopted", 0
         elif not claude_store_fits(blob):
@@ -1307,24 +1882,33 @@ def usage_window_percent(window) -> float | None:
         return None
 
 
-def claude_windows_snapshot(limits: dict, *, trusted: bool = False) -> dict | None:
+def claude_windows_snapshot(limits: dict, *, trusted: bool = False, binding=None) -> dict | None:
     if not isinstance(limits, dict): return None
     now = time.time()
     snap = {}
     for src, pct_key, end_key in WINDOW_FIELDS:
         window = limits.get(src)
         pct = usage_window_percent(window)
-        if pct is None or not isinstance(window, dict): continue
+        if not isinstance(window, dict) or pct is None:
+            if trusted:
+                ATTEMPT.setdefault("window_reasons", {})[src] = "missing_window" if window is None else "invalid_percent"
+            continue
         end = period_end_iso(window.get("resets_at") or window.get("resetsAt"))
-        if end is None: continue
+        if end is None:
+            if trusted:
+                ATTEMPT.setdefault("window_reasons", {})[src] = "invalid_or_ended_reset"
+            continue
         snap[pct_key] = pct
         snap[end_key] = end
         snap[src + "_fetched_at"] = now if trusted else None
         snap[src + "_observed_at"] = now
         snap[src + "_freshness_basis"] = "api_acquisition" if trusted else "unverified_native_receipt"
         snap[src + "_reading_source"] = "usage_api" if trusted else "claude_native"
+        snap[src + "_account"] = binding
+        snap[src + "_reset_acquired_at"] = now if binding else None
     if not snap: return None
-    if trusted: snap["fetched_at"] = now
+    if trusted:
+        snap.update(fetched_at=now, active_account=binding)
     return snap
 
 def remember_claude_limits(limits: dict, payload: dict | None = None) -> None:
@@ -1336,12 +1920,12 @@ def remember_claude_limits(limits: dict, payload: dict | None = None) -> None:
     with cache_lock(path):
         current = read_json(path) or {}
         for src, pct_key, end_key in WINDOW_FIELDS:
-            if pct_key not in snap: continue
+            if pct_key not in snap or current.get(src + "_reading_source") == "claude_desktop": continue
             # Unchanged native replay must not erase a trusted API acquisition.
             if current.get(pct_key) == snap[pct_key] and current.get(end_key) == snap[end_key]:
                 current[src + "_observed_at"] = snap[src + "_observed_at"]
                 continue
-            for key in (pct_key, end_key, src + "_fetched_at", src + "_observed_at", src + "_freshness_basis", src + "_reading_source"):
+            for key in window_keys(src, pct_key, end_key):
                 current[key] = snap[key]
         current.setdefault("source", "claude_code")
         write_cache(path, current)
@@ -1351,14 +1935,16 @@ def fetch_claude_weekly() -> dict | None:
     path = cache_file("statusline-claude-weekly.json")
     # Renew an expired terminal sign-in under Claude Code's own refresh lock
     # (owner-authorized 2026-10-15); desktop session tokens are never written.
-    renewal = renew_claude_terminal()
-    ATTEMPT["renewal"] = renewal
-    candidates = claude_candidates()
+    active_account = CLAUDE_ACTIVE_ACCOUNT
+    ATTEMPT["renewal"] = renew_claude_terminal(active_account)
+    candidates = ((row, source) for row, source in claude_candidates()
+                  if not active_account or account_binding(*claude_identity(row)) == active_account)
     oauth, source = next(candidates, (None, ""))
     ATTEMPT["credential_source"] = source or "unavailable"
     token = oauth_access(oauth)
     if not token:
-        record_fetch_error(path, "sign_in_required", 120, started_at)
+        error = "account_mismatch" if active_account else "sign_in_required"
+        record_fetch_error(path, error, 120, started_at)
         return None
     if oauth_expired(oauth):
         record_fetch_error(path, "sign_in_expired", 120, started_at)
@@ -1369,6 +1955,7 @@ def fetch_claude_weekly() -> dict | None:
             if oauth_expired(alternate):
                 continue
             source = alternate_source
+            oauth = alternate
             ATTEMPT["credential_source"] = source
             payload, code, server = claude_api_get(oauth_access(alternate))
             if code != 401:
@@ -1377,10 +1964,18 @@ def fetch_claude_weekly() -> dict | None:
         error = "rate_limited" if code == 429 else ("sign_in_expired" if code == 401 else "access_denied")
         record_fetch_error(path, error, server if code == 429 else 120, started_at, server)
         return None
-    snap = claude_windows_snapshot(payload or {}, trusted=True)
+    binding = account_binding(*claude_identity(oauth))
+    snap = claude_windows_snapshot(payload or {}, trusted=True, binding=active_account)
     if not snap:
         record_fetch_error(path, "network_error" if code is None else "usage_unavailable", 60, started_at)
         return None
+    observe_claude_desktop(path)
+    current_account = CLAUDE_ACTIVE_ACCOUNT
+    if ((active_account and current_account != active_account)
+            or (current_account and current_account != binding)):
+        record_fetch_error(path, "account_mismatch", 120, started_at)
+        return None
+    snap["active_account"] = current_account
     ATTEMPT["complete_acquisition"] = all(window_fresh(snap, w, 60) for w, _, _ in WINDOW_FIELDS)
     snap["source"] = "usage_api"
     snap["credential_source"] = source
@@ -1615,7 +2210,7 @@ def usage_segments(payload: dict, home: Path, trigger: str) -> list[str]:
     if looks_like_claude(payload):
         return claude_snapshot_segments(trigger)
     if looks_like_grok(payload):
-        snap = weekly_snapshot(home, trigger)
+        snap = grok_weekly_snapshot(home, terminal=True, trigger=trigger)
         bits = [weekly_segment(snap)]
         account = account_segment(snap)
         if account:
@@ -1952,21 +2547,23 @@ def btt_rgba(color: str, *, background: bool = False) -> str:
     return f"{r},{g},{b},255"
 
 
-def touch_meter(pct_raw, end_raw, *, when: str) -> dict:
-    """when is clock, day, or none. An ended window is blank until the next fetch."""
+def touch_meter(pct_raw, end_raw, *, when: str, grok_weekly: bool = False) -> dict:
+    """Keep the last peer reading while a reset awaits a new window."""
     end = parse_expiry(end_raw) if isinstance(end_raw, str) else None
     try:
         pct = number(pct_raw, None)
     except (TypeError, ValueError):
         pct = None
     now = datetime.now(timezone.utc)
-    if end is not None and end <= now:
-        pct = None
+    expired = end is not None and end <= now
+    if expired:
         end = None
+        if grok_weekly:
+            pct = None
     label = ""
     resets_at = None
     if end is not None:
-        resets_at = int(end.timestamp())
+        resets_at = end.timestamp() if grok_weekly else int(end.timestamp())
         if when == "clock":
             label = fmt_local_hm(end)
         elif when == "day":
@@ -1976,11 +2573,50 @@ def touch_meter(pct_raw, end_raw, *, when: str) -> dict:
     else:
         pct = max(0.0, min(100.0, pct))
         color = bar_color(pct)
-    return {"pct": pct, "end": label, "resets_at": resets_at, "color": btt_rgba(color)}
+    return {"pct": pct, "end": label, "resets_at": resets_at, "color": btt_rgba(color), "expired": expired}
 
 
-def touch_card(name: str, snap: dict | None, *, weekly_when: str) -> dict:
-    snap = snap or {}
+def touch_card(name: str, *, weekly_when: str, grok_snapshot: dict | None = None) -> dict:
+    provider = name.lower()
+    path = grok_cache_path() if provider == "grok" else cache_file("statusline-" + provider + "-weekly.json")
+    # Separate reader subprocesses share this clock, including CLT Python 3.9.
+    if provider == "grok":
+        snap = grok_snapshot or {}
+        read_at = snap.get("read_at")
+    else:
+        read_at = time.clock_gettime(time.CLOCK_MONOTONIC)
+        snap = read_json(path) or {}
+    if name == "Codex":
+        active = load_codex_auth()
+        binding = account_binding(active[1]) if active else None
+    else:
+        binding = CLAUDE_ACTIVE_ACCOUNT if provider == "claude" else None
+    snap["active_account"] = binding
+    for window, pct_key, end_key in WINDOW_FIELDS:
+        previous = snap.get(window + "_account")
+        if previous and binding and previous != binding:
+            for key in window_keys(window, pct_key, end_key):
+                snap.pop(key, None)
+    meta = trusted_server_retry(read_json(path.with_name(path.name + ".refresh.json")) or {})
+    if provider == "grok":
+        if snap.get("sign_in_unavailable"):
+            meta = grok_server_backoff(meta)
+        else:
+            cached = {} if snap.get("sign_in_changed") else snap
+            meta = grok_refresh_state(meta, cached, snap.get("credential_binding"))
+            # A reader can see a new snapshot just before its refresh metadata
+            # is updated. The snapshot owns partial state and its measurement.
+            last_failure = meta.get("last_failure")
+            failed_at = number(last_failure.get("at")) if isinstance(last_failure, dict) else 0
+            if number(snap.get("reading_at")) > max(failed_at, number(meta.get("error_at"))):
+                meta = {k: v for k, v in meta.items() if k not in ("error", "retry_at", "current_failure")}
+            if snap.get("partial") and not meta.get("current_failure"):
+                meta = {**meta, "current_failure": "partial_response"}
+            error = meta.get("error") or snap.get("error")
+            if error in ("sign_in_expired", "access_denied"):
+                snap = {k: snap[k] for k in ("sign_in_changed",) if k in snap}
+            if error:
+                snap = {**snap, "error": error, "retry_at": meta.get("retry_at", snap.get("retry_at"))}
     error = snap.get("error")
     # Reader renewal does not establish the desktop app's login state. An endpoint throttle also says nothing about inference capacity.
     # Keep the exact fetch failure available, but describe this as unavailable
@@ -1990,34 +2626,54 @@ def touch_card(name: str, snap: dict | None, *, weekly_when: str) -> dict:
         error = "usage_unavailable"
     card = {
         "name": name,
+        "read_at": read_at,
         "fetched_at": snap.get("fetched_at"),
         "error": error,
         "fetch_error": fetch_error,
         "retry_at": snap.get("retry_at"),
-        "source": snap.get("credential_source") or snap.get("source"),
+        "source": snap.get("credential_source") if snap.get("source") == "usage_api" and snap.get("credential_source") else snap.get("source"),
         "five_hour": touch_meter(snap.get("five_hour_percent"), snap.get("five_hour_end"), when="clock"),
-        "seven_day": touch_meter(snap.get("percent"), snap.get("period_end"), when=weekly_when),
+        "seven_day": touch_meter(snap.get("percent"), snap.get("period_end"), when=weekly_when,
+                                 grok_weekly=provider == "grok"),
     }
-    provider = "claude" if name == "Claude" else "codex"
-    path = cache_file("statusline-" + provider + "-weekly.json")
-    meta = trusted_server_retry(read_json(path.with_name(path.name + ".refresh.json")) or {})
     if provider == "claude": meta = normalize_recovery(meta, snap)
-    interval = poll_interval(snap, meta)
+    interval = poll_interval(snap, meta, provider=provider)
     card["recovery_state"] = "recovering" if provider == "claude" and recovering(meta) else "normal"
     card["recovery_successes"] = int(number(meta.get("recovery_successes")))
     card["request_interval_seconds"] = recovery_interval(meta) if card["recovery_state"] == "recovering" else interval
-    card["diagnostics"] = {k: meta[k] for k in ("current_failure", "last_failure", "attempts") if k in meta}
+    attempts = recorded_attempts(meta)
+    card["diagnostics"] = {k: meta[k] for k in ("current_failure", "last_failure") if k in meta}
+    if "attempts" in meta:
+        card["diagnostics"]["attempts"] = attempts
     card["poll_interval_seconds"] = interval
     card["next_refresh_at"] = provider_deadline(snap, meta, interval)
     card["request"] = REQUESTS.get(provider) or {"reason": "cache-only" if CACHE_ONLY else REFRESH_REASON,
                                                   "attempted": False, "deferred_by": None, "deferred_until": None}
+    last_attempt = attempts[-1] if attempts else {}
+    card["server_retry_at"] = meta.get("server_retry_at")
+    card["last_http_status"] = last_attempt.get("http_status")
+    card["last_attempt_completed_at"] = last_attempt.get("completed_at")
+    card["last_attempt_started_at"] = meta.get("last_attempt_started_at")
+    windows = ("five_hour", "seven_day")
+    if provider == "grok":
+        card.pop("five_hour")
+        windows = ("seven_day",)
+        card["sign_in_changed"] = bool(snap.get("sign_in_changed"))
+        card["sign_in_configured"] = snap.get("sign_in_configured", True)
+        if snap.get("sign_in_unavailable"):
+            card["next_refresh_at"] = max(card["next_refresh_at"], time.time() + 120)
     sources = set()
-    for window in ("five_hour", "seven_day"):
+    for window in windows:
         card[window]["fetched_at"] = snap.get(window + "_fetched_at")
         card[window]["observed_at"] = snap.get(window + "_observed_at")
         card[window]["freshness_basis"] = snap.get(window + "_freshness_basis", "unknown")
         card[window]["reading_source"] = snap.get(window + "_reading_source", "cache")
-        card[window]["is_fresh"] = window_fresh(snap, window, interval)
+        retained = provider == "grok" and bool(error or meta.get("current_failure"))
+        card[window]["is_fresh"] = window_fresh(snap, window, interval) and not retained
+        account = snap.get(window + "_account")
+        card[window]["warning_account"] = account if account and account == snap.get("active_account") else None
+        reasons = last_attempt.get("window_reasons")
+        card[window]["unavailable_reason"] = reasons.get(window) if isinstance(reasons, dict) else None
         sources.add(card[window]["reading_source"])
     card["reading_source"] = next(iter(sources)) if len(sources) == 1 else "mixed"
     return card
@@ -2025,21 +2681,25 @@ def touch_card(name: str, snap: dict | None, *, weekly_when: str) -> dict:
 
 def render_slots(payload: dict, home: Path, trigger: str) -> None:
     """Selected providers retain the original top-level slot keys."""
-    if not CACHE_ONLY:
+    if not CACHE_ONLY and SELECTED_PROVIDER != "grok":
         remember_claude_limits(payload.get("rate_limits"), payload)
     cards = {}
     if SELECTED_PROVIDER in ("all", "claude"):
-        cards["week"] = touch_card("Claude", claude_weekly_snapshot(trigger), weekly_when="none")
+        claude_weekly_snapshot(trigger)
+        cards["week"] = touch_card("Claude", weekly_when="none")
     if SELECTED_PROVIDER in ("all", "codex"):
-        cards["codex"] = touch_card("Codex", codex_weekly_snapshot(home, trigger), weekly_when="day")
+        codex_weekly_snapshot(home, trigger)
+        cards["codex"] = touch_card("Codex", weekly_when="day")
+    if SELECTED_PROVIDER in ("all", "grok"):
+        cards["grok"] = touch_card("Grok", weekly_when="none", grok_snapshot=grok_weekly_snapshot(home))
     print(json.dumps(cards, ensure_ascii=False))
 
 
 def configure_refresh(argv):
-    global TEST_CONFIG, REFRESH_REASON, CACHE_ONLY, SELECTED_PROVIDER
-    global CLAUDE_USAGE_URL, CODEX_USAGE_URL
+    global TEST_CONFIG, TEST_CONFIG_PATH, REFRESH_REASON, CACHE_ONLY, SELECTED_PROVIDER
+    global CLAUDE_USAGE_URL, CODEX_USAGE_URL, CREDITS_URL, SUBS_URL
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--provider", choices=["all", "claude", "codex"], default="all")
+    parser.add_argument("--provider", choices=["all", "claude", "codex", "grok"], default="all")
     parser.add_argument("--cache-only", action="store_true")
     parser.add_argument("--refresh-reason", choices=["automatic", "manual", "provider-start", "wake"], default="automatic")
     parser.add_argument("--test-config")
@@ -2062,15 +2722,26 @@ def configure_refresh(argv):
                 raise ValueError(f"Test {label} must be isolated under USAGE_TEST_ROOT")
             return resolved
 
-        isolated(opts.test_config, "config file")
-        TEST_CONFIG = json.loads(Path(opts.test_config).read_text())
-        for name in ("claude_url", "codex_url") + (("claude_token_url",) if TEST_CONFIG.get("claude_store_file") else ()):
+        TEST_CONFIG_PATH = isolated(opts.test_config, "config file")
+        TEST_CONFIG = json.loads(TEST_CONFIG_PATH.read_text())
+        optional_urls = ("claude_token_url",) if TEST_CONFIG.get("claude_store_file") else ()
+        optional_urls += tuple(key for key in ("grok_url", "grok_subscription_url") if key in TEST_CONFIG)
+        if (TEST_CONFIG.get("grok_token") or TEST_CONFIG.get("grok_home")) and "grok_url" not in TEST_CONFIG:
+            raise ValueError("Test Grok credentials require a loopback endpoint")
+        for name in ("claude_url", "codex_url") + optional_urls:
             url = TEST_CONFIG[name]
             parsed = urlparse(url)
             if parsed.scheme != "http" or not ipaddress.ip_address(parsed.hostname).is_loopback:
                 raise ValueError("Test endpoints must be literal HTTP loopback addresses")
         if isolated(TEST_CONFIG.get("cache_dir"), "cache") == (project_dir() / "cache").resolve():
             raise ValueError("Test cache must be isolated and absolute")
+        if TEST_CONFIG.get("codex_app_server"):
+            isolated(TEST_CONFIG["codex_app_server"], "Codex app-server fixture")
+        if TEST_CONFIG.get("claude_desktop_history"):
+            isolated(TEST_CONFIG["claude_desktop_history"], "Claude Desktop history")
+        if TEST_CONFIG.get("grok_home"):
+            home = isolated(TEST_CONFIG["grok_home"], "Grok home")
+            isolated(str(home / "auth.json"), "Grok sign-in")
         if TEST_CONFIG.get("claude_store_file"):
             isolated(TEST_CONFIG["claude_store_file"], "sign-in store")
             home = isolated(TEST_CONFIG.get("claude_home"), "Claude home")
@@ -2078,6 +2749,8 @@ def configure_refresh(argv):
             isolated(str(home) + ".lock", "refresh lock")
             isolated(str(home / ".oauth_refresh.lock"), "refresh lock")
         CLAUDE_USAGE_URL, CODEX_USAGE_URL = TEST_CONFIG["claude_url"], TEST_CONFIG["codex_url"]
+        CREDITS_URL = TEST_CONFIG.get("grok_url", "")
+        SUBS_URL = TEST_CONFIG.get("grok_subscription_url", "")
     return rest
 
 
@@ -2123,9 +2796,14 @@ def main() -> None:
     CALLER = caller_for(fmt)
     if TEST_CONFIG is not None and TEST_CONFIG.get("caller") in ("touchbar", "statusline"):
         CALLER = TEST_CONFIG["caller"]  # test mode needs --format slots; this stands in for a terminal caller
-    if fmt != "slots" and any(arg.split("=", 1)[0] in ("--provider", "--cache-only", "--refresh-reason", "--test-config") for arg in sys.argv[1:]):
+    guarded_tui = TEST_CONFIG is not None and fmt == "tui"
+    if fmt != "slots" and not guarded_tui and any(arg.split("=", 1)[0] in (
+            "--provider", "--cache-only", "--refresh-reason", "--test-config") for arg in sys.argv[1:]):
         raise SystemExit("Provider/cache/test options require --format slots")
     payload = load_stdin()
+    if guarded_tui and (CACHE_ONLY or SELECTED_PROVIDER != "grok" or not looks_like_grok(payload) or looks_like_claude(payload)
+                        or isinstance(payload.get("rate_limits"), dict) and payload["rate_limits"]):
+        raise SystemExit("Guarded TUI requires --provider grok and a Grok statusline payload")
     trigger = payload.get("trigger") if isinstance(payload.get("trigger"), str) else "state"
     home = grok_home()
     if fmt == "slots":

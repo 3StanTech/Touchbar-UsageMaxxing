@@ -4,11 +4,11 @@ test isolation and terminal sign-in renewal, through the real CLI and loopback H
 
 Run: USAGE_TEST_ROOT=<dir> python3 test_reader_contracts.py --script <reader under root> --out <dir under root>
 """
-import argparse,json,subprocess,sys,threading,time,hashlib
+import argparse,json,os,subprocess,sys,threading,time,hashlib,runpy
 from pathlib import Path
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE))
-from fixture_usage import Fixture,guard
+from fixture_usage import Fixture,guard,iso
 parser=argparse.ArgumentParser();parser.add_argument('--script',required=True);parser.add_argument('--out',required=True);a=parser.parse_args();out=guard(a.out);out.mkdir(parents=True,exist_ok=True);script=guard(a.script);checks=[]
 def passed(name):checks.append({'case':name,'result':'pass'})
 def contracts():
@@ -34,7 +34,7 @@ def contracts():
   f.reset();f.rows['codex']=(float('nan'),float('nan'));x=f.command('codex')['codex'];assert x['error']=='usage_unavailable' and x['five_hour']['pct'] is None;passed('nonfinite Codex API percentages cannot become fresh limits')
   f.reset();f.rows['codex']=(12,40);f.ends['codex']=(10**20,10**20);x=f.command('codex')['codex'];assert not x['five_hour']['is_fresh'] and x['five_hour']['resets_at'] is None;passed('overflow Codex API reset is unknown, never a crash')
   f.ends['codex']=(int(time.time()+3600),int(time.time()+86400))
-  f.reset();f.rows={'claude':(88,45),'codex':(12,40)};x=f.command();assert x['week']['poll_interval_seconds']==30 and x['codex']['poll_interval_seconds']==60;passed('provider independence')
+  f.reset();f.rows.update(claude=(88,45),codex=(12,40));x=f.command();assert x['week']['poll_interval_seconds']==30 and x['codex']['poll_interval_seconds']==60;passed('provider independence')
   f.partial='seven_day';f.advance();x=f.command('claude')['week'];assert x['poll_interval_seconds']==30 and not x['seven_day']['is_fresh'];passed('partial high retains mode and independent old window age')
   f.rows['claude']=(20,45);f.advance();x=f.command('claude')['week'];assert x['poll_interval_seconds']==30;passed('partial low cannot silently decelerate')
   f.partial=None;f.advance();x=f.command('claude')['week'];assert x['poll_interval_seconds']==60;passed('complete low acquisition decelerates')
@@ -67,7 +67,356 @@ def contracts():
   passed('test refuses real endpoints')
  finally:f.close()
  renewal_contracts()
+ grok_contracts()
  report={'result':'pass','script_sha256':hashlib.sha256(script.read_bytes()).hexdigest(),'checks':checks,'scope':'real CLI/HTTP contracts; synthetic recovery only'};(out/'reader-contract-results.json').write_text(json.dumps(report,indent=2));print('Reader contracts passed:',len(checks),flush=True)
+def grok_contracts():
+    f = Fixture(script, out, "grok-fixture")
+    cache = f.cache / "statusline-weekly.json"
+    metadata = cache.with_name(cache.name + ".refresh.json")
+    tui_args = [str(f.script), "--format", "tui", "--provider", "grok", "--test-config", str(f.config)]
+    tui_input = json.dumps({"model": {"id": "grok-4.7"}, "cwd": "/fixture/work"})
+    evidence = {}
+    try:
+        f.hold["grok"] = threading.Event()
+        with subprocess.Popen(f.args("grok", "automatic"), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as first:
+            try:
+                f.wait_requests("grok", 1)
+                busy = f.command("grok", "manual")["grok"]
+                assert busy["request"]["deferred_by"] == "fetch_in_progress" and f.count["grok"] == 1
+                for provider, key in (("claude", "week"), ("codex", "codex")):
+                    assert f.command(provider)[key]["seven_day"]["is_fresh"]
+                assert f.command("grok", only=True)["grok"]["seven_day"]["pct"] is None
+            finally:
+                f.hold["grok"].set()
+                stdout, stderr = first.communicate(timeout=10)
+        fresh = json.loads(stdout)["grok"]
+        assert first.returncode == 0 and fresh["seven_day"]["is_fresh"], stderr
+        assert f.command("grok", only=True)["grok"]["fetched_at"] == fresh["fetched_at"]
+        assert all(f.count[name] == 1 for name in ("claude", "codex", "grok"))
+        passed("Grok slot readers coalesce while peers complete; cache-only preserves acquisition age")
+        evidence["fresh"] = fresh
+
+        assert f.subscriptions == 0, f.subscriptions
+        for _ in range(2):
+            tui = subprocess.run(tui_args, input=tui_input, capture_output=True, text=True, timeout=8)
+            assert tui.returncode == 0 and "renew" in tui.stdout, tui.stderr
+        assert f.count["grok"] == 1 and f.subscriptions == 1
+        assert f.last_subscription_token == "Bearer synthetic-grok"
+        passed("actual Grok TUI reuses app-first billing and fetches terminal subscription only once")
+
+        f.advance("grok")
+        f.hold["grok"].clear()
+        with subprocess.Popen(tui_args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True) as terminal:
+            terminal.stdin.write(tui_input)
+            terminal.stdin.close()
+            terminal.stdin = None
+            try:
+                f.wait_requests("grok", 2)
+                joined = f.command("grok", "manual")["grok"]
+                assert joined["request"]["deferred_by"] == "fetch_in_progress" and f.count["grok"] == 2
+            finally:
+                f.hold["grok"].set()
+                terminal_output, terminal_error = terminal.communicate(timeout=8)
+        assert terminal.returncode == 0 and "renew" in terminal_output and f.subscriptions == 1, terminal_error
+        passed("real terminal refresh and app slot share one in-flight Grok billing request")
+
+        f.advance("grok")
+        original = f.command("grok", only=True)["grok"]["seven_day"]
+        f.sequence["grok"] = [{"rows": (None, None)}]
+        partial = f.command("grok")["grok"]
+        assert partial["seven_day"]["pct"] == original["pct"] and not partial["seven_day"]["is_fresh"]
+        assert partial["seven_day"]["fetched_at"] == original["fetched_at"]
+        assert partial["diagnostics"]["current_failure"] == "partial_response"
+        passed("Grok same-week partial read retains last measured aggregate and its age")
+        evidence["retained_partial"] = partial
+
+        f.advance("grok", age=90)
+        f.sequence["grok"] = [{"status": 429, "retry": 70}]
+        stale = f.command("grok")["grok"]
+        assert stale["error"] == "rate_limited" and stale["seven_day"]["pct"] == 1 and not stale["seven_day"]["is_fresh"]
+        for reason in ("automatic", "manual", "wake", "provider-start"):
+            assert f.command("grok", reason)["grok"]["retry_at"] == stale["retry_at"]
+        assert f.count["grok"] == 4
+        assert f.command("claude", "manual")["week"]["seven_day"]["is_fresh"]
+        assert f.command("codex", "manual")["codex"]["seven_day"]["is_fresh"]
+        passed("Grok Retry-After bounds all callers without delaying Claude or Codex")
+        evidence["throttled"] = stale
+
+        ended = json.loads(cache.read_text())
+        ended.update(period_end=iso(time.time()-1), retry_at=time.time()-1)
+        cache.write_text(json.dumps(ended))
+        assert f.command("grok", only=True)["grok"]["seven_day"]["pct"] is None
+        f.cfg["grok_token"] = "synthetic-grok-next"
+        f.config.write_text(json.dumps(f.cfg))
+        switched = f.command("grok", only=True)["grok"]
+        assert switched["seven_day"]["fetched_at"] is None
+        deferred = f.command("grok", "wake")["grok"]
+        assert deferred["error"] is None and deferred["diagnostics"].get("current_failure") is None
+        assert deferred["request"]["deferred_by"] == "server_retry" and f.count["grok"] == 4
+        # Advance the server deadline without clearing the persisted recovery state.
+        persisted = json.loads(metadata.read_text())
+        persisted["server_retry_at"] = time.time()-1
+        metadata.write_text(json.dumps(persisted))
+        f.ends["grok"] = (None, int(time.time()+6*86400))
+        f.sequence["grok"] = [{"rows": (None, 0)}]
+        recovered = f.command("grok", "wake")["grok"]
+        assert recovered["seven_day"]["pct"] == 0 and recovered["seven_day"]["is_fresh"]
+        passed("Expired week, changed sign-in and retained server backoff recover into the new period")
+        evidence.update(account_switched=switched, server_backoff=deferred, recovered=recovered,
+                        counts=f.count, subscription_requests=f.subscriptions)
+        (out / "grok-recovery.json").write_text(json.dumps(evidence, indent=2) + "\n")
+
+        f.reset()
+        f.sequence["grok"] = [{"status": 401}]
+        expired = f.command("grok")["grok"]
+        assert expired["error"] == "sign_in_expired" and expired["retry_at"] > time.time()
+        f.cfg["grok_token"] = "synthetic-grok-replacement"
+        f.config.write_text(json.dumps(f.cfg))
+        switched = f.command("grok", "manual")["grok"]
+        assert switched["seven_day"]["is_fresh"] and switched["error"] is None and f.count["grok"] == 2
+        passed("a new Grok sign-in can replace a prior credential's local 401 cooldown")
+
+        f.reset()
+        f.sequence["grok"] = [{"rows": (None, 10**400)}]
+        slots = f.command()
+        assert slots["grok"]["seven_day"]["pct"] is None and not slots["grok"]["seven_day"]["is_fresh"]
+        assert all(slots[k]["seven_day"]["is_fresh"] for k in ("week", "codex"))
+        passed("overflow in Grok billing leaves both peer cards intact")
+        check_grok_malformed_data(f)
+
+        f.reset()
+        proxy_env = os.environ | {"http_proxy": f"http://127.0.0.1:{f.server.server_port}", "NO_PROXY": "", "no_proxy": ""}
+        proxied = subprocess.run(f.args("grok", "automatic"), input="{}", capture_output=True, text=True, env=proxy_env, timeout=8)
+        assert proxied.returncode == 0 and json.loads(proxied.stdout)["grok"]["seven_day"]["is_fresh"], proxied.stderr
+        assert f.count["grok"] == 1
+        saved_url = f.cfg["grok_url"]
+        f.cfg["grok_url"] = saved_url.replace("127.0.0.1", "localhost")
+        f.config.write_text(json.dumps(f.cfg))
+        refused = subprocess.run(f.args("grok", "automatic"), input="{}", capture_output=True, text=True, timeout=8)
+        assert refused.returncode != 0 and f.count["grok"] == 1
+        f.cfg["grok_url"] = saved_url
+        f.config.write_text(json.dumps(f.cfg))
+        passed("guarded Grok reads are direct loopback and reject a non-literal endpoint")
+        check_malformed_grok_auth(f)
+        check_grok_auth_expiry(f, tui_args, tui_input)
+        check_grok_legacy_cache(f, tui_args, tui_input)
+        check_grok_replacement_delivery(f)
+    finally:
+        f.close()
+
+
+def check_grok_malformed_data(f):
+    f.reset()
+    f.command()
+    cache = f.cache / "statusline-weekly.json"
+    metadata = cache.with_name(cache.name + ".refresh.json")
+    nested = '{"unused":' + '[' * 2000 + '0' + ']' * 2000 + '}'
+    large_integer = '{"unused":' + '9' * 5000 + '}'
+    invalid_files = (b'\xff', b'{', b'[]', large_integer.encode(), nested.encode())
+    for path in (cache, metadata):
+        original = path.read_bytes()
+        invalid_sidecars = (b'{"attempts":5,"server_retry_at":0}',
+                           b'{"attempts":[{"http_status":429,"retry_after":7,"window_reasons":true}],"server_retry_at":0}')
+        for raw in invalid_files + (invalid_sidecars if path == metadata else ()):
+            path.write_bytes(raw)
+            slots = f.command(only=True)
+            assert all(slots[key]["seven_day"]["is_fresh"] for key in ("week", "codex"))
+            expected = None if path == cache else 1
+            assert slots["grok"]["seven_day"]["pct"] == expected
+        path.write_bytes(original)
+    assert f.count == {"claude": 1, "codex": 1, "grok": 1}
+    passed("malformed Grok cache and refresh metadata cannot suppress peer slots")
+
+    for raw in (nested, large_integer):
+        f.reset()
+        f.sequence["grok"] = [{"raw": raw}]
+        slots = f.command()
+        assert all(slots[key]["seven_day"]["is_fresh"] for key in ("week", "codex"))
+        assert slots["grok"]["error"] == "malformed_response" and slots["grok"]["seven_day"]["pct"] is None
+        assert f.count == {"claude": 1, "codex": 1, "grok": 1}
+    passed("Grok billing decoder failures cannot suppress peer slots")
+
+
+def check_grok_replacement_delivery(f):
+    f.reset()
+    auth = f.grok_auth_file()
+    auth.write_text('{"sign-in":{"key":"synthetic-next-account"}}')
+    f.sequence["grok"] = [{"rows": (None, 43)}]
+    assert f.command("grok")["grok"]["seven_day"]["pct"] == 43
+    reader = runpy.run_path(str(f.script))
+    snapshot = reader["grok_weekly_snapshot"]
+    namespace = snapshot.__globals__
+    namespace["TEST_CONFIG"] = f.cfg
+
+    # Let the old caller enter on a previous sign-in, then publish the cache
+    # already acquired by the new sign-in before the old caller delivers.
+    saved = (f.cache / "statusline-weekly.json").read_bytes()
+    auth.write_text('{"sign-in":{"key":"synthetic-prior-account"}}')
+
+    def old_attempt_completes(name, fetch, *, credential_binding):
+        namespace["note_request"](name, True)
+        auth.write_text('{"sign-in":{"key":"synthetic-next-account"}}')
+        (f.cache / "statusline-weekly.json").write_bytes(saved)
+        return None
+
+    namespace["provider_snapshot"] = old_attempt_completes
+    row = snapshot(auth.parent)
+    assert row["percent"] == 43 and row["sign_in_changed"]
+    assert not namespace["REQUESTS"]["grok"]["attempted"]
+    passed("older Grok delivery retains current-account cache and drops its old request feedback")
+
+    def old_attempt_signs_out(name, fetch, *, credential_binding):
+        namespace["note_request"](name, False, "manual_floor")
+        auth.write_text("{}")
+        return None
+
+    namespace["provider_snapshot"] = old_attempt_signs_out
+    row = snapshot(auth.parent)
+    assert row["error"] == "sign_in_required" and not row["sign_in_configured"]
+    assert namespace["REQUESTS"]["grok"]["deferred_by"] is None
+    passed("Grok sign-out clears a pending deferral from the previous sign-in")
+
+
+def check_malformed_grok_auth(f):
+    f.reset()
+    f.command()
+    auth = f.grok_auth_file()
+    for raw in (bytes([255, 254]), b'{"sign-in":{"key":"\\ud800"}}', b'{"ignored":' + b'9' * 5000 + b'}',
+                b'{"nested":' + b'[' * 2000 + b'0' + b']' * 2000 + b'}', b'["synthetic"]',
+                b'{"sign-in":{"key":123}}', b'{"sign-in":{"key":"a\\r\\nb"}}'):
+        auth.write_bytes(raw)
+        slots = f.command(only=True)
+        assert slots["grok"]["error"] == "sign_in_required"
+        assert slots["grok"]["seven_day"]["pct"] is None
+        assert all(slots[k]["seven_day"]["is_fresh"] for k in ("week", "codex"))
+    assert f.count == {"claude": 1, "codex": 1, "grok": 1}
+    passed("UTF-8, surrogate, integer, nesting and type failures leave cached peer cards intact")
+    guarded_home = f.cfg["grok_home"]
+    try:
+        f.cfg["grok_home"] = os.environ["USAGE_TEST_ROOT"]
+        f.config.write_text(json.dumps(f.cfg))
+        args = [*f.args("grok", "automatic"), "--cache-only"]
+        refused = subprocess.run(args, input="{}", capture_output=True, text=True, timeout=8)
+        assert refused.returncode != 0 and "Grok home must be isolated" in refused.stderr
+    finally:
+        f.cfg["grok_home"] = guarded_home
+        f.config.write_text(json.dumps(f.cfg))
+    passed("guarded Grok auth refuses a home outside its fixture directory")
+
+
+def grok_tui(args, payload, reason="automatic"):
+    result = subprocess.run([*args, "--refresh-reason", reason], input=payload,
+                            capture_output=True, text=True, timeout=8)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def check_grok_auth_expiry(f, tui_args, tui_input):
+    f.reset()
+    auth = f.grok_auth_file()
+
+    def sign_in(token, expires):
+        auth.write_text(json.dumps({"sign-in": {"key": token, "expires_at": iso(time.time() + expires)}}))
+
+    sign_in("synthetic-grace", 3600)
+    assert f.command("grok")["grok"]["seven_day"]["is_fresh"]
+    f.advance("grok")
+    sign_in("synthetic-grace", -60)
+    f.sequence["grok"] = [{"status": 401}]
+    assert "1.0%" in grok_tui(tui_args, tui_input)
+    meta = f.cache / "statusline-weekly.json.refresh.json"
+    cooldown = meta.read_bytes()
+    for reason in ("automatic", "manual", "wake"):
+        strict = f.command("grok", reason)["grok"]
+        assert strict["error"] == "sign_in_required" and strict["seven_day"]["pct"] is None
+        assert not strict["request"]["attempted"]
+        assert "1.0%" in grok_tui(tui_args, tui_input, reason)
+        assert meta.read_bytes() == cooldown and f.count["grok"] == 2
+    assert [row["auth"] for row in f.requests] == ["Bearer synthetic-grace"] * 2
+    passed("the same expired auth-file token shares the terminal 401 cooldown through strict app reads")
+
+    sign_in("synthetic-replacement", 3600)
+    f.sequence["grok"] = [{"status": 429, "retry": 240}]
+    limited = f.command("grok", "manual")["grok"]
+    assert limited["error"] == "rate_limited" and f.count["grok"] == 3
+    assert "1.0%" not in grok_tui(tui_args, tui_input)
+    sign_in("synthetic-after-throttle", 3600)
+    app = f.command("grok", "wake")["grok"]
+    assert app["error"] is None and app["request"]["deferred_by"] == "server_retry"
+    assert app["next_refresh_at"] == limited["next_refresh_at"] and app["seven_day"]["pct"] is None
+    assert "1.0%" not in grok_tui(tui_args, tui_input, "manual") and f.count["grok"] == 3
+    passed("auth-file replacement bypasses local 401 cooldown while both callers honor shared 429")
+
+
+def check_grok_legacy_cache(f, tui_args, tui_input):
+    auth = f.grok_auth_file()
+    auth.write_text(json.dumps({"sign-in": {"key": "synthetic-legacy-replacement"}}))
+    cache = f.cache / "statusline-weekly.json"
+    meta = f.cache / "statusline-weekly.json.refresh.json"
+    for label, age, end in (("fresh", 2, time.time() + 3600), ("expired", 120, time.time() - 60)):
+        f.reset()
+        legacy = {"percent": 37, "fetched_at": time.time() - age, "period_end": iso(end),
+                  "is_trial": False, "renew_at": iso(time.time() + 20 * 86400)}
+        cache.write_text(json.dumps(legacy))
+        assert f.command("grok", only=True)["grok"]["seven_day"]["pct"] is None
+        f.sequence["grok"] = [{"status": 503}]
+        if label == "fresh":
+            output = grok_tui(tui_args, tui_input)
+            assert "37%" in output and "renew" in output and f.count["grok"] == 0
+            assert f.command("grok")["grok"]["error"] == "usage_unavailable"
+        output = grok_tui(tui_args, tui_input)
+        assert "37%" in output and "renew" in output and f.count["grok"] == 1 and f.subscriptions == 0
+        assert json.loads(cache.read_text()) == legacy
+        assert f.command("grok", only=True)["grok"]["seven_day"]["pct"] is None
+
+        timing = json.loads(meta.read_text())
+        timing.update(next_attempt_at=time.time() - 1, retry_at=time.time() - 1)
+        meta.write_text(json.dumps(timing))
+        assert f.command("grok", "wake")["grok"]["seven_day"]["is_fresh"] and f.count["grok"] == 2
+        output = grok_tui(tui_args, tui_input)
+        assert "1.0%" in output and "37%" not in output and f.subscriptions == 1
+        passed(f"{label} unbound Grok TUI cache survives failed replacement and stays terminal-only until success")
+
+
+    incomplete_measurements = (
+        {},
+        {"creditUsagePercent": "unavailable"},
+        {"creditUsagePercent": False},
+        {"creditUsagePercent": True},
+        {"productUsage": [{"usagePercent": False}]},
+        {"productUsage": [{"usagePercent": True}]},
+    )
+    for first in ("app", "tui"):
+        for measurement in incomplete_measurements:
+            f.reset()
+            legacy = {"percent": 37, "fetched_at": time.time() - 120,
+                      "period_end": iso(time.time() + 3600), "is_trial": False,
+                      "renew_at": iso(time.time() + 20 * 86400)}
+            cache.write_text(json.dumps(legacy))
+            config = {"currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY",
+                                        "end": iso(f.ends["grok"][1])}, **measurement}
+            f.sequence["grok"] = [{"raw": json.dumps({"config": config})}]
+            if first == "app":
+                row = f.command("grok")["grok"]
+                assert row["request"]["attempted"] and row["seven_day"]["pct"] is None
+            output = grok_tui(tui_args, tui_input)
+            assert "37%" in output and "renew" in output and f.count["grok"] == 1
+            assert json.loads(cache.read_text()) == legacy
+            assert f.command("grok", only=True)["grok"]["seven_day"]["pct"] is None
+
+            timing = json.loads(meta.read_text())
+            timing["next_attempt_at"] = time.time() - 1
+            meta.write_text(json.dumps(timing))
+            f.sequence["grok"] = [{"rows": (None, 0)}]
+            measured = f.command("grok", "wake")["grok"]
+            assert measured["seven_day"]["is_fresh"] and measured["seven_day"]["pct"] == 0
+            output = grok_tui(tui_args, tui_input)
+            assert "0.0%" in output and "37%" not in output and f.subscriptions == 1
+        passed(f"{first}-first incomplete Grok response retains legacy until an explicit zero")
+
+
 def renewal_contracts():
  f=Fixture(script,out,'renewal-fixture');past=int(time.time()*1000)-3600_000
  try:

@@ -5,11 +5,11 @@ Touch Bar health label and menu line for each reader state.
 
 Run: USAGE_TEST_ROOT=<dir> python3 test_app_rules.py --app <verification .app under root> --out <dir under root>
 """
-import argparse, json, plistlib, subprocess, sys, time
+import argparse, json, os, plistlib, re, subprocess, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixture_usage import guard  # noqa: E402
+from fixture_usage import Fixture, guard  # noqa: E402
 
 p = argparse.ArgumentParser(); p.add_argument('--app', required=True); p.add_argument('--out', required=True); a = p.parse_args()
 APP, OUT = guard(a.app), guard(a.out)
@@ -38,7 +38,7 @@ now = time.time(); cases = []; expected = []; counter = 0
 def add(name, expected_schedule=True, expected_eligible=None, **changes):
     global counter
     counter += 1
-    window = {'provider': 'claude', 'kind': 'five_hour', 'percent': 90, 'reset': now + 3600 + counter, 'acquired': now, 'basis': 'api_acquisition', 'interval': 30, 'fresh': True}
+    window = {'provider': 'claude', 'kind': 'five_hour', 'percent': 90, 'reset': now + 3600 + counter * 3, 'acquired': now, 'basis': 'api_acquisition', 'interval': 30, 'fresh': True, 'account': 'test-account'}
     window.update(changes)
     cases.append({'case': name, 'now': now, 'window': window})
     expected.append((expected_schedule, expected_schedule if expected_eligible is None else expected_eligible))
@@ -50,7 +50,12 @@ for provider in ['claude', 'codex']:
 reset = now + 7200
 add('high startup/jump', reset=reset); add('restart persisted dedup', False, True, reset=reset)
 add('independent weekly window', kind='seven_day', percent=98, reset=reset); add('independent other provider', provider='codex', reset=reset)
-add('new five-hour reset', reset=reset + 1)
+add('one-second drift', False, True, reset=reset + 1)
+add('same reset on a different account', reset=reset, account='another-account')
+add('unknown account', False, False, account=None)
+add('matched Desktop acquisition', reset=reset + 5, basis='desktop_acquisition')
+add('Desktop acquisition without a reset', False, False, reset=None, basis='desktop_acquisition')
+add('genuine new period', reset=reset + 5400)
 for status, name in [(0, 'permission undetermined'), (1, 'permission denied'), (2, 'authorized'), (3, 'provisional')]:
     add(name, status in (2, 3), True); cases[-1]['authorization'] = status
 for name, changes in [('stale', {'fresh': False}), ('age exceeds fast allowance', {'acquired': now - 36}), ('age exceeds normal allowance', {'acquired': now - 66, 'interval': 60}),
@@ -66,9 +71,39 @@ check(f'limit notification rules ({len(cases)} cases)', ok, r.stderr or actual)
 (OUT / 'notification-rules/rules-ledger.json').write_text('{corrupt')
 r, _ = run('notification-rules', {'cases': cases}, 'notification-rules')
 check('corrupt notification ledger fails closed', r.returncode != 0, r.returncode)
+legacy_id = f'usage-limit.claude.five_hour.{int(reset)}'
+old_schedule = now - 30
+legacy_cases = [
+    {'case': 'legacy drift suppressed', 'now': now,
+     'window': dict(cases[20]['window'], reset=reset + 1)},
+    {'case': 'corrected period remains active after original reset', 'now': int(reset) + .5,
+     'window': dict(cases[20]['window'], reset=int(reset) + 1, acquired=int(reset) - .5)},
+    {'case': 'after actual rollover', 'now': reset + 2,
+     'window': dict(cases[20]['window'], reset=reset + 3600, acquired=reset + 2)},
+]
+r, rows = run('notification-rules', {'cases': legacy_cases, 'seed': {
+    'version': 1, 'scheduled': {legacy_id: old_schedule}}}, 'legacy-limit')
+ledger = json.loads((OUT / 'legacy-limit/rules-ledger.json').read_text()) if rows else {}
+check('legacy reset identity suppresses drift, allows genuine rollover and keeps original time',
+      rows is not None and [row['schedules'] for row in rows] == [False, False, True]
+      and ledger['scheduled'].get(legacy_id) == old_schedule, r.stderr or rows)
+
+
+uncertain = dict(cases[20]['window'], reset=reset)
+r, rows = run('notification-rules', {'seed': {
+    'version': 2, 'scheduled': {}, 'intents': {legacy_id: now - 1}, 'nativeSeen': {}, 'delivery': {},
+    'warningAccounts': {legacy_id: 'test-account'}, 'episodes': {}, 'readings': {},
+}, 'cases': [
+    {'case': 'interrupted send suppresses repeat', 'now': now, 'window': uncertain},
+    {'case': 'another account can warn', 'now': now, 'window': dict(uncertain, account='different-account')},
+    {'case': 'genuine rollover can warn', 'now': reset + 2,
+     'window': dict(uncertain, acquired=reset + 2, reset=reset + 3600)},
+]}, 'interrupted-send')
+check('durable send intent prevents a repeat with no surviving native record',
+      rows is not None and [row['schedules'] for row in rows] == [False, True, True], r.stderr or rows)
 
 # Monitoring-gap warnings: three active minutes without fresh data near a limit, once per outage.
-base = {'provider': 'claude', 'kind': 'five_hour', 'percent': 88, 'reset': now + 3600, 'acquired': now - 180, 'basis': 'api_acquisition', 'interval': 30, 'fresh': False}
+base = {'provider': 'claude', 'kind': 'five_hour', 'percent': 88, 'reset': now + 3600, 'acquired': now - 180, 'basis': 'api_acquisition', 'interval': 30, 'fresh': False, 'account': 'test-account'}
 cases, expected = [], []
 
 
@@ -116,30 +151,92 @@ def card(failure=None, age=10, fresh=True, **extra):
 
 
 labels = [
-    ('healthy', card(), None, 'up to date'),
-    ('sign-in expired', card('sign_in_expired', 700, False), 'Sign in', 'usage reader credential expired'),
-    ('sign-in missing', card('sign_in_required', 700, False), 'Sign in', 'usage reader credential unavailable'),
-    ('throttled, 4 min 5 s to the next attempt', card('rate_limited', 400, False, retry_at=now + 245, next_refresh_at=now + 245), 'Wait 5m', 'usage endpoint throttled'),
-    ('throttled, exactly 4 min left', card('rate_limited', 400, False, retry_at=now + 240, next_refresh_at=now + 240), 'Wait 4m', 'usage endpoint throttled'),
-    ('throttled, under a minute left', card('rate_limited', 400, False, retry_at=now + 45, next_refresh_at=now + 45), 'Wait 1m', 'usage endpoint throttled'),
-    ('throttled, server asks 90 min', card('rate_limited', 400, False, retry_at=now + 5400, next_refresh_at=now + 60), 'Wait 1h 30m', 'usage endpoint throttled'),
-    ('throttled, 59 min 1 s rounds up to the hour', card('rate_limited', 400, False, retry_at=now + 3541, next_refresh_at=now + 60), 'Wait 1h 00m', 'usage endpoint throttled'),
-    ('throttled, 90 min 1 s rounds up', card('rate_limited', 400, False, retry_at=now + 5401, next_refresh_at=now + 60), 'Wait 1h 31m', 'usage endpoint throttled'),
-    ('throttled, deadline passed', card('rate_limited', 400, False, retry_at=now - 5, next_refresh_at=now - 5), 'Wait', 'usage endpoint throttled'),
-    ('access denied', card('access_denied', 700, False), 'Access denied', 'usage access denied'),
-    ('stale without failure', card(None, 720, False), '↻ 12m', 'waiting for fresh usage'),
-] + [(f'{failure}, cached reading kept', card(failure, 700, False), '↻ 11m', text) for failure, text in [
-    ('transport_timeout', 'usage request timed out; retained reading'), ('renewal_transport_timeout', 'usage request timed out; retained reading'),
+    ('healthy', card(), [None, None], 'up to date'),
+    ('credential expired', card('sign_in_expired', 700, False), ['↻\u202f11m', '↻\u202f11m'], 'usage reader credential expired'),
+    ('credential rejected', card('sign_in_expired', 700, False, last_http_status=401), ['↻\u202f11m', '↻\u202f11m'], 'endpoint rejected'),
+    ('credential missing', card('sign_in_required', 700, False), ['↻\u202f11m', '↻\u202f11m'], 'usage reader credential unavailable'),
+    ('local retry', card('rate_limited', 400, False, next_refresh_at=now + 245), ['↻\u202f6m', '↻\u202f6m'], 'local retry in 4m'),
+    ('server retry', card('rate_limited', 400, False, server_retry_at=now + 240), ['↻\u202f6m', '↻\u202f6m'], 'server asked to wait 4m'),
+    ('expired window', card(five_hour=dict(meter(90, 30, False), expired=True)), ['↻\u202f<1m', None], 'reset elapsed'),
+    ('weekly only', card('partial_response', five_hour=dict(meter(92, 720, False), unavailable_reason='missing_window')),
+     ['↻\u202f12m', None], 'missing from response'),
+    ('Desktop with unknown reset', card(five_hour=dict(meter(45, 12), freshness_basis='desktop_acquisition')),
+     ['↻\u202f<1m', None], 'Desktop reset unknown'),
+    ('access denied', card('access_denied', 700, False), ['↻\u202f11m', '↻\u202f11m'], 'usage access denied'),
+    ('stale without failure', card(None, 720, False), ['↻\u202f12m', '↻\u202f12m'], 'waiting for fresh usage'),
+] + [(f'{failure}, cached reading kept', card(failure, 700, False), ['↻\u202f11m', '↻\u202f11m'], text) for failure, text in [
+    ('transport_timeout', 'usage request timed out'), ('renewal_transport_timeout', 'usage request timed out'),
     ('malformed_response', 'usage response incomplete or invalid'), ('renewal_malformed_response', 'usage response incomplete or invalid'),
-    ('partial_response', 'usage response incomplete or invalid'), ('operation_timeout', 'usage read timed out; result uncertain'),
-    ('budget_timeout', 'usage read timed out; result uncertain'), ('app_timeout', 'usage read timed out; result uncertain'),
-    ('network_error', 'connection failed; retrying'), ('usage_unavailable', 'usage unavailable; retrying')]] + [
-    ('network error, no cached reading', dict(card('network_error'), five_hour={}, seven_day={}), '↻', 'connection failed; retrying')]
+    ('partial_response', 'usage response incomplete or invalid'), ('operation_timeout', 'usage read timed out'),
+    ('budget_timeout', 'usage read timed out'), ('app_timeout', 'usage read timed out'),
+    ('network_error', 'connection failed'), ('usage_unavailable', 'usage unavailable')]] + [
+    ('network error, no cached reading', dict(card('network_error'), five_hour={}, seven_day={}), [None, None], 'connection failed')]
 r, rows = run('health-labels', {'cases': [{'case': n, 'now': now, 'card': c} for n, c, _, _ in labels]}, 'health-labels')
 check('health labels: one result per case, in order', rows is not None and [row['case'] for row in rows] == [n for n, _, _, _ in labels], r.stderr or rows)
-for (name, _, label, text), row in zip(labels, rows or [{}] * len(labels)):
-    check(f'health label: {name}', row.get('label') == label and text in (row.get('description') or ''), r.stderr or row)
+for (name, _, ages, text), row in zip(labels, rows or [{}] * len(labels)):
+    check(f'health label: {name}', row.get('ages') == ages and text in (row.get('description') or ''), r.stderr or row)
+check('provider fallback when both windows are unavailable', rows is not None and rows[-1]['empty'] == '↻', rows[-1] if rows else None)
 
+
+def grok_overview(*, signed_in=True, grok_active=True):
+    tag = "grok-overview" if signed_in else f"grok-unsigned-{'active' if grok_active else 'idle'}"
+    fixture = Fixture(guard(APP.parent / "reader/statusline.sh"), OUT, tag)
+    state = fixture.root / "state"
+    state.mkdir()
+    activity = fixture.root / "activity.json"
+    if not signed_in:
+        fixture.cfg.pop("grok_token")
+        fixture.config.write_text(json.dumps(fixture.cfg))
+    activity.write_text(json.dumps([
+        {"after": 0.01, "providers": ["grok"] if grok_active else []},
+        {"after": 1.2, "snapshot": "overview-at-limit"},
+        {"after": 1.3, "health": True},
+        {"after": 1.5, "tap": True},
+    ]))
+    fixture.rows.update(claude=(91, 100), codex=(100, 98), grok=(None, 100))
+    env = os.environ | {"USAGE_TEST_STATE": str(state), "USAGE_TEST_ACTIVITY": str(activity),
+                        "USAGE_TEST_CONFIG": str(fixture.config), "USAGE_TEST_READER": str(fixture.script)}
+    try:
+        with subprocess.Popen([str(EXE)], env=env, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE) as app:
+            try:
+                deadline = time.monotonic() + 8
+                path = state / "events.json"
+                events = []
+                while time.monotonic() < deadline and app.poll() is None:
+                    if path.is_file():
+                        events = json.loads(path.read_text())
+                        if any(row["event"] == "tap-feedback" for row in events):
+                            break
+                    time.sleep(0.04)
+                health = next((row["detail"].split(" | ")[-1] for row in events if row["event"] == "health"), "")
+                providers = {row["provider"] for row in events if row["event"] == "refresh-complete"}
+                feedback = [row["detail"] for row in events if row["event"] == "tap-feedback"]
+                if signed_in:
+                    check("native 621-point overview renders and Grok menu reports its reset",
+                          (state / "overview-at-limit.png").is_file() and health.startswith("Grok:")
+                          and "resets " in health and "5-hour" not in health
+                          and re.search(r"\d{1,2}:\d{2}:\d{2}", health) is not None, health)
+                    check("Grok-only startup reads all windows and a tap settles once",
+                          providers == {"claude", "codex", "grok"} and len(feedback) == 1,
+                          {"providers": sorted(providers), "feedback": feedback})
+                elif grok_active:
+                    check("active unsigned Grok settles amber without a Grok request",
+                          len(feedback) == 1 and "grok=sign_in_required" in feedback[0]
+                          and fixture.count["grok"] == 0, feedback)
+                else:
+                    check("inactive unsigned Grok does not suppress fresh Claude and Codex feedback",
+                          feedback == ["fresh"] and fixture.count["grok"] == 0, feedback)
+            finally:
+                if app.poll() is None:
+                    app.terminate()
+                app.communicate(timeout=5)
+    finally:
+        fixture.close()
+
+
+grok_overview()
+grok_overview(signed_in=False)
+grok_overview(signed_in=False, grok_active=False)
 (OUT / 'app-rules-results.json').write_text(json.dumps({'checks': results}, indent=2))
 failed = [x for x in results if x['result'] != 'pass']
 print(f'app rules: {len(results) - len(failed)}/{len(results)} passed')

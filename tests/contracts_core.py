@@ -53,7 +53,7 @@ with tempfile.TemporaryDirectory(dir=ROOT/'fixtures') as tmp:
    assert time.time()<end,provider+' request never arrived'
    time.sleep(.02)
  def passed(name):results.append({'scenario':name,'result':'pass'})
- reset();before=len(requests);x=cmd(only=True);assert set(x)=={'week','codex'} and len(requests)==before;passed('cache-only without credentials or HTTP')
+ reset();before=len(requests);x=cmd(only=True);assert set(x)=={'week','codex','grok'} and len(requests)==before;passed('cache-only without credentials or HTTP')
  x=cmd('claude','automatic');assert set(x)=={'week'} and x['week']['five_hour']['pct']==27;passed('selected provider retains top-level key and usage schema')
  cmd('claude','manual');assert len(requests)==2
  cmd('claude','manual');assert len(requests)==2;passed('manual bypasses ordinary TTL once, repeated clicks stay bounded')

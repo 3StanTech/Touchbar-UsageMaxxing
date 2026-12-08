@@ -29,6 +29,16 @@ private enum Runtime {
     static let state = NSHomeDirectory() + "/Library/Application Support/UsageTouchBar"
     static let cache = (script as NSString).deletingLastPathComponent + "/cache"
     #endif
+    static let desktopHistory: URL? = {
+        #if PROVIDER_TEST
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: config)),
+              let row = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let path = row["claude_desktop_history"] as? String else { return nil }
+        return URL(fileURLWithPath: guarded(path))
+        #else
+        return URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Claude/plan-usage-history.json")
+        #endif
+    }()
     static let ledger = URL(fileURLWithPath: state + "/notifications.json")
     static var events: URL {
         #if PROVIDER_TEST
@@ -42,7 +52,12 @@ private let scriptPath = Runtime.script
 // Re-presenting the system modal bar dismisses native HUD popups (brightness, volume, sliders),
 // so only reclaim the overlay after it has stayed covered for this long.
 private let reclaimGraceSeconds: TimeInterval = 10
-private let harnessNames: Set<String> = ["grok", "claude", "codex"]
+private let usageProviders = ["claude", "codex", "grok"]
+private let harnessNames = Set(usageProviders)
+
+private func slotKey(_ provider: String) -> String {
+    provider == "claude" ? "week" : provider
+}
 
 private func loadDFR() -> Bool {
     let path = "/System/Library/PrivateFrameworks/DFRFoundation.framework/DFRFoundation"
@@ -111,6 +126,15 @@ private struct Meter {
     var observedAt: Date? = nil
     var freshnessBasis = "unknown"
     var isFresh = false
+    var warningAccount: String?
+    var unavailableReason: String?
+    var expired = false
+
+    func fresh(at now: TimeInterval, interval: TimeInterval) -> Bool {
+        guard isFresh, let date = fetchedAt, !expired else { return false }
+        let age = now - date.timeIntervalSince1970
+        return age >= 0 && age <= interval + 5 && (resetsAt.map { $0 > now } ?? true)
+    }
 }
 
 private struct Provider {
@@ -130,63 +154,96 @@ private struct Provider {
     var requestInterval: TimeInterval = 60
     var currentFailure: String? = nil
     var requestReason: String? = nil
+    var requestAttempted = false
     var deferredBy: String? = nil
     var deferredUntil: Date? = nil
     var lastAttemptAt: Date? = nil
+    var attemptStartedAt: Date? = nil
+    var serverRetryAt: Date? = nil
+    var lastHTTPStatus: Int?
+    var readAt: TimeInterval?
+    var signInChanged = false
+    var signInConfigured = true
     var loading = false
+
+    var weeklyOnly: Bool { name == "Grok" }
+    var windows: [(String, Meter)] { weeklyOnly ? [("weekly", week)] : [("5-hour", five), ("weekly", week)] }
 }
 
-private func providerDate(_ provider: Provider) -> Date? {
-    let meters = [provider.five, provider.week].filter { $0.pct != nil }
-    guard !meters.isEmpty, meters.allSatisfy({ $0.fetchedAt != nil }) else { return nil }
-    return meters.compactMap { $0.fetchedAt }.min()
+private func emptyProviderLabel(_ provider: Provider) -> String? {
+    guard provider.five.pct == nil, provider.week.pct == nil else { return nil }
+    return provider.loading ? "Loading" : "↻"
 }
 
-private func healthLabel(_ provider: Provider, now: TimeInterval) -> String? {
-    if provider.loading && providerDate(provider) == nil { return "Loading" }
-    switch provider.currentFailure ?? provider.fetchError ?? provider.error {
-    case "access_denied": return "Access denied"
-    case "sign_in_required", "sign_in_expired": return "Sign in"
-    case "rate_limited":
-        // Whole minutes until the next attempt, rounded up to match the strip's minute redraw;
-        // plain "Wait" once that moment has passed.
-        guard let next = [provider.retryAt, provider.nextRefreshAt].compactMap({ $0 }).max()?.timeIntervalSince1970, next > now else { return "Wait" }
-        let minutes = Int(((next - now) / 60).rounded(.up))
-        return minutes < 60 ? "Wait \(minutes)m" : String(format: "Wait %dh %02dm", minutes / 60, minutes % 60)
-    default: break
-    }
-    guard let date = providerDate(provider) else { return "↻" }
-    let age = max(0, now - date.timeIntervalSince1970)
-    guard age > provider.pollInterval + 5 || !provider.five.isFresh || !provider.week.isFresh else { return nil }
-    let minutes = Int(age / 60)
-    return minutes >= 60 ? "↻ \(minutes / 60)h" : "↻ \(minutes)m"
+private func windowAgeLabel(_ meter: Meter, interval: TimeInterval, now: TimeInterval) -> String? {
+    guard meter.pct != nil,
+          !meter.fresh(at: now, interval: interval) || (meter.freshnessBasis == "desktop_acquisition" && meter.resetsAt == nil)
+    else { return nil }
+    guard let date = meter.fetchedAt?.timeIntervalSince1970, date <= now else { return "↻" }
+    let minutes = Int((now - date) / 60)
+    if minutes == 0 { return "↻\u{202F}<1m" }
+    return minutes >= 60 ? "↻\u{202F}\(minutes / 60)h" : "↻\u{202F}\(minutes)m"
 }
 
 private func healthDescription(_ provider: Provider, now: TimeInterval) -> String {
-    if provider.loading && providerDate(provider) == nil { return "\(provider.name): loading usage" }
+    if provider.loading && emptyProviderLabel(provider) != nil { return "\(provider.name): loading usage" }
+    let currentFailure = provider.currentFailure ?? provider.fetchError ?? provider.error
     let state: String
-    switch provider.currentFailure ?? provider.fetchError ?? provider.error {
+    switch currentFailure {
     case "sign_in_required": state = "usage reader credential unavailable"
-    case "sign_in_expired": state = "usage reader credential expired"
+    case "sign_in_expired":
+        state = provider.lastHTTPStatus == 401 ? "usage endpoint rejected the reader credential" : "usage reader credential expired"
     case "access_denied": state = "usage access denied"
-    case "rate_limited":
-        state = "usage endpoint throttled; retry in \(countdown(to: [provider.retryAt, provider.nextRefreshAt].compactMap { $0 }.max()?.timeIntervalSince1970, now: now) ?? "a moment")"
-    case "transport_timeout", "renewal_transport_timeout": state = "usage request timed out; retained reading"
+    case "account_mismatch": state = "reader credential does not match the active usage account"
+    case "rate_limited": state = "usage endpoint throttled"
+    case "transport_timeout", "renewal_transport_timeout": state = "usage request timed out"
     case "malformed_response", "renewal_malformed_response", "partial_response": state = "usage response incomplete or invalid"
-    case "operation_timeout", "budget_timeout", "app_timeout": state = "usage read timed out; result uncertain"
-    case "network_error": state = "connection failed; retrying"
-    case "usage_unavailable": state = "usage unavailable; retrying"
-    default: state = healthLabel(provider, now: now) == nil ? "up to date" : "waiting for fresh usage"
+    case "operation_timeout", "budget_timeout", "app_timeout": state = "usage read timed out"
+    case "network_error": state = "connection failed"
+    case "usage_unavailable": state = "usage unavailable"
+    default:
+        state = provider.windows.allSatisfy { $0.1.fresh(at: now, interval: provider.pollInterval) }
+            ? "up to date" : "waiting for fresh usage"
     }
-    let ages = [("5-hour", provider.five), ("weekly", provider.week)].map { label, meter in
-        guard meter.freshnessBasis == "api_acquisition", let date = meter.fetchedAt, date.timeIntervalSince1970 <= now else { return "\(label) age unknown" }
-        return "\(label) \(Int(now-date.timeIntervalSince1970))s old"
-    }.joined(separator: "; ")
-    let next = [provider.retryAt, provider.nextRefreshAt].compactMap { $0 }.max()
-    let retry = next.map { "; next attempt in \(Int(max(0, $0.timeIntervalSince1970 - now)))s" } ?? "; next attempt unknown"
-    let recovery = provider.recoveryState == "recovering"
-        ? "; stabilizing after throttling (requests every \(waitText(provider.requestInterval)), \(provider.recoverySuccesses) complete readings)" : ""
-    return "\(provider.name): \(state); \(ages)\(recovery)\(retry)\(deferredClause(provider, now: now))"
+    var details = [state]
+    for (label, meter) in provider.windows {
+        var window = label
+        if let date = meter.fetchedAt?.timeIntervalSince1970, date <= now {
+            window += " \(Int(now - date))s old"
+        } else {
+            window += " age unknown"
+        }
+        if meter.expired || (meter.resetsAt.map { $0 <= now } ?? false) { window += " (reset elapsed)" }
+        else if let reason = meter.unavailableReason {
+            switch reason {
+            case "missing_window": window += " (missing from response)"
+            case "invalid_percent": window += " (invalid percentage)"
+            case "invalid_or_ended_reset": window += " (invalid or elapsed reset)"
+            case "invalid_percent_or_reset": window += " (invalid percentage or reset)"
+            default: break
+            }
+        } else if meter.freshnessBasis == "desktop_acquisition" && meter.resetsAt == nil {
+            window += " (Desktop reset unknown)"
+        }
+        details.append(window)
+    }
+    if provider.weeklyOnly, let reset = provider.week.resetsAt, reset > now {
+        let time = Date(timeIntervalSince1970: reset).formatted(.dateTime.weekday(.abbreviated)
+            .month(.abbreviated).day().hour().minute().second())
+        details.append("resets " + time)
+    }
+    let next = [provider.retryAt, provider.nextRefreshAt].compactMap { $0 }.max()?.timeIntervalSince1970
+    if let server = provider.serverRetryAt?.timeIntervalSince1970, server > now {
+        details.append("server asked to wait \(waitText(server - now))")
+    }
+    if let next, next > now {
+        let local = currentFailure != nil && (provider.serverRetryAt?.timeIntervalSince1970 ?? 0) < next
+        details.append("\(local ? "local retry" : "next attempt") in \(waitText(next - now))")
+    }
+    if provider.recoveryState == "recovering" {
+        details.append("stabilizing after throttling (requests every \(waitText(provider.requestInterval)), \(provider.recoverySuccesses) complete readings)")
+    }
+    return "\(provider.name): \(details.joined(separator: " · "))\(deferredClause(provider, now: now))"
 }
 
 private func waitText(_ seconds: TimeInterval) -> String {
@@ -198,11 +255,11 @@ private func waitText(_ seconds: TimeInterval) -> String {
 private func deferredClause(_ provider: Provider, now: TimeInterval) -> String {
     guard provider.requestReason == "manual" else { return "" }
     // Another reader process held the fetch; its result replaces this row when it lands.
-    if provider.deferredBy == "fetch_in_progress" { return "; manual refresh joined a reading already in progress" }
+    if provider.deferredBy == "fetch_in_progress" { return " · manual refresh joined a reading already in progress" }
     guard let until = provider.deferredUntil?.timeIntervalSince1970, until > now else { return "" }
     switch provider.deferredBy {
-    case "server_retry": return "; manual refresh deferred: server asked to wait \(waitText(until - now))"
-    case "manual_floor": return "; manual refresh deferred: next allowed in \(waitText(until - now))"
+    case "server_retry": return " · manual refresh deferred: server asked to wait \(waitText(until - now))"
+    case "manual_floor": return " · manual refresh deferred: next allowed in \(waitText(until - now))"
     default: return ""
     }
 }
@@ -222,9 +279,11 @@ private let limitRed = NSColor(srgbRed: 1.0, green: 0.27, blue: 0.23, alpha: 1)
 private let staleAmber = NSColor(srgbRed: 1.0, green: 0.80, blue: 0.0, alpha: 1)
 
 private func markColor(_ name: String) -> NSColor {
-    name.lowercased() == "claude"
-        ? NSColor(srgbRed: 0.85, green: 0.47, blue: 0.34, alpha: 1)
-        : NSColor(white: 0.91, alpha: 1)
+    switch name.lowercased() {
+    case "claude": return NSColor(srgbRed: 0.85, green: 0.47, blue: 0.34, alpha: 1)
+    case "grok": return NSColor(srgbRed: 0.07, green: 0.55, blue: 1, alpha: 1)
+    default: return NSColor(white: 0.91, alpha: 1)
+    }
 }
 
 private func countdown(to stamp: TimeInterval?, now: TimeInterval) -> String? {
@@ -262,6 +321,24 @@ private func stripGlyph(_ top: Meter, _ bottom: Meter) -> NSImage {
 private final class UsageStripView: NSView {
     var claude = Provider(name: "Claude", five: emptyMeter(), week: emptyMeter())
     var codex = Provider(name: "Codex", five: emptyMeter(), week: emptyMeter())
+    var grok = Provider(name: "Grok", five: emptyMeter(), week: emptyMeter())
+
+    subscript(key: String) -> Provider {
+        get {
+            switch key {
+            case "week": return claude
+            case "grok": return grok
+            default: return codex
+            }
+        }
+        set {
+            switch key {
+            case "week": claude = newValue
+            case "grok": grok = newValue
+            default: codex = newValue
+            }
+        }
+    }
     var onClick: ((String) -> Void)?
     private var lastTouchAt: TimeInterval = -1
     // Tap feedback: a light sweep on tap, then a bottom progress line that runs
@@ -272,7 +349,6 @@ private final class UsageStripView: NSView {
     private var animationTimer: Timer?
     private static let sweepSeconds: TimeInterval = 0.35
     private static let finishSeconds: TimeInterval = 0.25
-    private static let progressCapSeconds: TimeInterval = 20
 
     override init(frame frameRect: NSRect) {
         super.init(frame: NSRect(x: 0, y: 0, width: touchStripWidth, height: 30))
@@ -286,31 +362,40 @@ private final class UsageStripView: NSView {
         NSSize(width: touchStripWidth, height: 30)
     }
 
-    func show(claude: Provider?, codex: Provider?) -> [TimeInterval] {
-        if let claude { self.claude = claude }
-        if let codex { self.codex = codex }
+    func show(_ slots: [String: Provider]) -> [TimeInterval] {
+        for (key, row) in slots { self[key] = row }
         needsDisplay = true
-        return [self.claude.five.resetsAt, self.claude.week.resetsAt, self.codex.five.resetsAt, self.codex.week.resetsAt]
-            .compactMap { $0 }
+        return [claude, codex, grok].flatMap { $0.windows.compactMap { $0.1.resetsAt } }
     }
 
     override func draw(_ dirtyRect: NSRect) {
         let fonts = stripFonts()
         let now = Date().timeIntervalSince1970
-        // The system-modal bar is narrower than the item (the close box and collapsed
-        // Control Strip take the ends), so lay out against what is actually on screen.
-        let width = visibleRect.width > 0 ? min(bounds.width, visibleRect.width) : bounds.width
-        let gap: CGFloat = 12
-        let claudeFixed = layout(claude, x: 0, width: width, barW: 0, fonts: fonts, now: now, draw: false)
-        let codexFixed = layout(codex, x: 0, width: width, barW: 0, fonts: fonts, now: now, draw: false)
-        let bars = CGFloat(claudeFixed.bars + codexFixed.bars)
-        let budget = width - gap - claudeFixed.width - codexFixed.width
-        let barW = bars > 0 ? min(160, max(18, floor(budget / bars))) : 0
-        let claudeW = claudeFixed.width + barW * CGFloat(claudeFixed.bars)
-        let codexX = claudeW + gap
-        layout(claude, x: 0, width: claudeW, barW: barW, fonts: fonts, now: now, draw: true)
-        layout(codex, x: codexX, width: width - codexX, barW: barW, fonts: fonts, now: now, draw: true)
-        drawTapFeedback(width: width, now: ProcessInfo.processInfo.systemUptime)
+        let content = visibleRect.isEmpty ? bounds : bounds.intersection(visibleRect)
+        guard content.width > 0 else { return }
+        var weekly = grok
+        if let reset = weekly.week.resetsAt, reset <= now { weekly.week = emptyMeter() }
+        let rows = [claude, codex, weekly]
+        let gap: CGFloat = 8
+        let fixed = rows.map { layout($0, x: 0, width: content.width, barW: 0, fonts: fonts, now: now, draw: false) }
+        let bars = CGFloat(fixed.reduce(0) { $0 + $1.bars })
+        let fixedWidth = 2 * gap + fixed.reduce(0) { $0 + $1.width }
+        let scale = min(1, content.width / (fixedWidth + bars * 18))
+        let barW = min(160, floor((content.width / scale - fixedWidth) / max(1, bars) + 0.001))
+
+        NSGraphicsContext.current?.saveGraphicsState()
+        NSBezierPath(rect: content).addClip()
+        let context = NSGraphicsContext.current?.cgContext
+        context?.translateBy(x: content.minX, y: bounds.midY * (1 - scale))
+        context?.scaleBy(x: scale, y: scale)
+        var x: CGFloat = 0
+        for (row, measured) in zip(rows, fixed) {
+            let width = measured.width + barW * CGFloat(measured.bars)
+            layout(row, x: x, width: width, barW: barW, fonts: fonts, now: now, draw: true)
+            x += width + gap
+        }
+        NSGraphicsContext.current?.restoreGraphicsState()
+        drawTapFeedback(width: content.width, now: ProcessInfo.processInfo.systemUptime)
     }
 
     func beginTapFeedback() {
@@ -348,9 +433,9 @@ private final class UsageStripView: NSView {
         let now = ProcessInfo.processInfo.systemUptime
         if let start = sweepStart, now - start > Self.sweepSeconds { sweepStart = nil }
         if let end = progressEnd, now - end.at > Self.finishSeconds { progressStart = nil; progressEnd = nil }
-        if let start = progressStart, progressEnd == nil, now - start > Self.progressCapSeconds { progressStart = nil }
         needsDisplay = true
-        if sweepStart == nil && progressStart == nil {
+        let stationary = progressEnd == nil && progressStart.map { now - $0 > 3 } == true
+        if sweepStart == nil && (progressStart == nil || stationary) {
             animationTimer?.invalidate()
             animationTimer = nil
         }
@@ -420,11 +505,9 @@ private final class UsageStripView: NSView {
         fonts: StripFonts, now: TimeInterval, draw: Bool
     ) -> (width: CGFloat, bars: Int) {
         let rect = NSRect(x: originX, y: 0, width: width, height: bounds.height)
-        let health = healthLabel(provider, now: now)
         if draw {
             NSGraphicsContext.current?.saveGraphicsState()
             NSBezierPath(rect: rect).addClip()
-            if health != nil { NSGraphicsContext.current?.cgContext.setAlpha(0.55) }
         }
         defer { if draw { NSGraphicsContext.current?.restoreGraphicsState() } }
         let dim = NSColor.white.withAlphaComponent(0.62)
@@ -447,10 +530,18 @@ private final class UsageStripView: NSView {
         }
         x += 12
         x += text(provider.name, fonts.name, .white) + 8
-        for (index, (label, meter, weekly)) in [("5H", provider.five, false), ("7D", provider.week, true)].enumerated() {
+        if let empty = emptyProviderLabel(provider) {
+            x += text(empty, fonts.time, staleAmber) + 4
+            return (x - originX, 0)
+        }
+        let windows = provider.weeklyOnly ? [("7D", provider.week, true)] : [("5H", provider.five, false), ("7D", provider.week, true)]
+        for (index, (label, meter, weekly)) in windows.enumerated() {
             if index > 0 { x += 10 }
+            let stale = meter.pct != nil && !meter.fresh(at: now, interval: provider.pollInterval)
+            let age = windowAgeLabel(meter, interval: provider.pollInterval, now: now)
+            if stale && draw { NSGraphicsContext.current?.cgContext.setAlpha(0.55) }
             // Segments vs. ticked pill already tell 5h from week; the label returns only when a meter is replaced by "Limit".
-            if let pct = meter.pct, pct >= 100 {
+            if let pct = meter.pct, pct >= 100, age == nil, !provider.weeklyOnly {
                 x += text(label, fonts.label, faint, kern: 0.6) + 4
                 x += text("Limit", fonts.limit, limitRed) + 5
                 x += text(backText(meter, weekly: weekly, now: now), fonts.time, dim)
@@ -465,18 +556,18 @@ private final class UsageStripView: NSView {
                 bars += 1
                 x += barW + 5
             }
-            if meter.pct.map({ $0 < 100 }) ?? true {
-                x += text(percentText(meter), fonts.number, meter.pct == nil ? dim : meter.color)
-                if let when = timeText(meter, weekly: weekly, now: now) {
+            if provider.weeklyOnly || age != nil || (meter.pct.map({ $0 < 100 }) ?? true) {
+                let percent = provider.weeklyOnly ? exactPercent(meter.pct) : percentText(meter)
+                x += text(percent, fonts.number, meter.pct == nil ? dim : meter.color)
+                if let age {
+                    if draw { NSGraphicsContext.current?.cgContext.setAlpha(1) }
+                    x += 4
+                    x += text(age, fonts.time, staleAmber)
+                } else if let when = timeText(meter, weekly: weekly, now: now) {
                     x += 4
                     x += text(when, fonts.time, dim)
                 }
             }
-        }
-        if let health {
-            x += 6
-            if draw { NSGraphicsContext.current?.cgContext.setAlpha(1) }
-            x += text(health, fonts.time, staleAmber)
         }
         x += 4
         return (x - originX - barW * CGFloat(bars), bars)
@@ -518,6 +609,12 @@ private final class UsageStripView: NSView {
 
     private func percentText(_ meter: Meter) -> String {
         meter.pct.map { String(format: "%.0f%%", $0.rounded()) } ?? "—"
+    }
+
+    private func exactPercent(_ pct: Double?) -> String {
+        guard let pct else { return "—" }
+        let value = String(pct)
+        return (value.hasSuffix(".0") ? String(value.dropLast(2)) : value) + "%"
     }
 
     private func drawBar(_ meter: Meter, in rect: NSRect, tick: CGFloat?) {
@@ -596,8 +693,11 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     private let usageID = NSTouchBarItem.Identifier("local.agents.usagetouchbar.usage")
     private var providerTimers: [String: Timer] = [:]
     private var cacheWatcher: DispatchSourceFileSystemObject?
+    private var desktopWatcher: DispatchSourceFileSystemObject?
+    private var desktopStamp: DesktopStamp?
     private var cacheDebounce: DispatchWorkItem?
     private var observingCache = false
+    private var cacheObservationPending = false
     private var notifications = UsageNotifications(ledgerURL: Runtime.ledger)
     private var notificationItem: NSMenuItem?
     private var visible = false
@@ -610,8 +710,25 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     #endif
     private var cacheReady = false
     private var inFlight: Set<String> = []
-    private var tapPending: Set<String> = []
-    private var tapStale: [String] = []
+    private struct TapRefresh {
+        var requirements: [String: TapRequirement]
+        var failures: [String] = []
+    }
+    private struct TapRequirement {
+        var earliest: Date
+        var previousFive: Date
+        var previousWeek: Date
+        var externalAttempt = false
+        var lastCompleted: Date?
+    }
+    private struct DesktopStamp: Equatable {
+        var inode: UInt64
+        var modified: Date
+        var bytes: UInt64
+    }
+    private var tapSequence = 0
+    private var taps: [Int: TapRefresh] = [:]
+    private var runningStarted: [String: Date] = [:]
     private var pending: [String: String] = [:]
     private var runningReason: [String: String] = [:]
     private var observers: [NSObjectProtocol] = []
@@ -689,6 +806,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         consumeLifecycleState()
         loadCache()
         watchCache()
+        watchDesktop()
         updateClock()
     }
 
@@ -730,6 +848,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         clockTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.usageView?.needsDisplay = true
+                self?.observeCache()
                 self?.updateHealth()
             }
         }
@@ -741,9 +860,11 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     private func didWake() {
         consumeLifecycleState()
         event("wake")
+        watchDesktop()
         // Waking while idle never fetches; waking with work restarts the gap-warning grace.
         guard !paused else { return }
         if !activeProviders.isEmpty { activeSince = ProcessInfo.processInfo.systemUptime }
+        observeCache()
         refresh(reason: "wake"); evaluateWarnings()
     }
 
@@ -773,7 +894,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
                     }
                     else if row["health"] as? Bool == true, let view = self.usageView {
                         let now = Date().timeIntervalSince1970
-                        self.event("health", detail: [view.claude, view.codex].map { healthDescription($0, now: now) }.joined(separator: " | "))
+                        self.event("health", detail: usageProviders.map { healthDescription(view[slotKey($0)], now: now) }.joined(separator: " | "))
                     }
                     else if row["permission"] as? Bool == true { self.notifications.refreshPermission() }
                     else if let providers = row["providers"] as? [String], Set(providers).isSubset(of: harnessNames) { self.applyHarness(Set(providers), force: false) }
@@ -789,7 +910,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         item.button?.title = "Usage"
         item.button?.toolTip = "Usage Touch Bar"
         let menu = NSMenu()
-        for name in ["Claude", "Codex"] {
+        for name in usageProviders.map({ $0.capitalized }) {
             let row = NSMenuItem(title: "\(name): waiting for usage", action: nil, keyEquivalent: "")
             row.isEnabled = false
             menu.addItem(row)
@@ -874,20 +995,76 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
 
     // A Touch Bar tap or menu Refresh is a manual refresh with strip feedback that ends on the real result.
     private func tapRefresh(source: String) {
-        tapPending = ["claude", "codex"]
-        tapStale = []
+        tapSequence += 1
+        let sequence = tapSequence
+        let now = Date()
+        let providers = usageProviders.map { ($0, usageView?[slotKey($0)]) }
+        let requirements = Dictionary(uniqueKeysWithValues: providers.map { provider, row in
+            return (provider, TapRequirement(earliest: runningStarted[provider] ?? now,
+                                             previousFive: row?.five.fetchedAt ?? .distantPast,
+                                             previousWeek: row?.week.fetchedAt ?? .distantPast,
+                                             lastCompleted: row?.lastAttemptAt))
+        })
+        taps[sequence] = TapRefresh(requirements: requirements)
         usageView?.beginTapFeedback()
         event("tap", detail: source)
-        refresh(reason: "manual")
+        for (provider, _) in providers where !inFlight.contains(provider) {
+            refreshProvider(provider, reason: "manual")
+        }
+        // Also bounds a tap joining a separate status-line process or an app
+        // launch that cannot finish reading the initial cache.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 96) { [weak self] in
+            guard let self, let tap = self.taps[sequence] else { return }
+            for provider in tap.requirements.keys { self.settleTap(sequence, provider, stale: "app_timeout") }
+        }
     }
 
-    // Green only when every provider got a fresh reading (D22); otherwise amber, naming why.
-    private func settleTap(_ provider: String, stale: String?) {
-        guard tapPending.remove(provider) != nil else { return }
-        if let stale { tapStale.append("\(provider)=\(stale)") }
-        guard tapPending.isEmpty else { return }
-        usageView?.finishTapFeedback(stale: !tapStale.isEmpty)
-        event("tap-feedback", detail: tapStale.isEmpty ? "fresh" : "stale " + tapStale.sorted().joined(separator: " "))
+    private func settleTap(_ sequence: Int, _ provider: String, stale: String?) {
+        guard var tap = taps[sequence], tap.requirements.removeValue(forKey: provider) != nil else { return }
+        if let stale { tap.failures.append("\(provider)=\(stale)") }
+        if !tap.requirements.isEmpty { taps[sequence] = tap; return }
+        taps.removeValue(forKey: sequence)
+        if sequence == tapSequence { usageView?.finishTapFeedback(stale: !tap.failures.isEmpty) }
+        event("tap-feedback", detail: tap.failures.isEmpty ? "fresh" : "stale " + tap.failures.sorted().joined(separator: " "))
+    }
+
+    private func resolveTaps(_ provider: String, row: Provider?, fromCache: Bool = false) {
+        for sequence in taps.keys.sorted() {
+            guard var requirement = taps[sequence]?.requirements[provider] else { continue }
+            if provider == "grok", row?.error == "sign_in_required",
+               row?.signInConfigured == false, !activeProviders.contains("grok") {
+                settleTap(sequence, provider, stale: nil)
+                continue
+            }
+            if !fromCache, row?.deferredBy == "fetch_in_progress" {
+                requirement.externalAttempt = true
+                if let start = row?.attemptStartedAt, start > (row?.lastAttemptAt ?? .distantPast) {
+                    requirement.earliest = start
+                }
+                taps[sequence]?.requirements[provider] = requirement
+            }
+            if let row {
+                let now = Date().timeIntervalSince1970
+                let measured = row.weeklyOnly ? [(row.week, requirement.previousWeek)]
+                    : [(row.five, requirement.previousFive), (row.week, requirement.previousWeek)]
+                if measured.allSatisfy({ meter, previous in
+                    guard let acquired = meter.fetchedAt else { return false }
+                    return meter.fresh(at: now, interval: row.pollInterval)
+                        && acquired > previous && acquired >= requirement.earliest
+                }) {
+                    settleTap(sequence, provider, stale: nil)
+                    continue
+                }
+            }
+            if requirement.externalAttempt {
+                if row != nil {
+                    guard let finished = row?.lastAttemptAt, finished > (requirement.lastCompleted ?? .distantPast),
+                          !fromCache || finished >= requirement.earliest else { continue }
+                }
+            } else if fromCache { continue }
+            let failure = row.map { $0.deferredBy ?? $0.currentFailure ?? $0.error ?? "retained_usage_not_fresh" }
+            settleTap(sequence, provider, stale: failure ?? "app_timeout")
+        }
     }
 
     @objc private func refreshNow() {
@@ -914,7 +1091,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
             refresh(reason: "provider-start")
         }
         evaluateWarnings()
-        for provider in arrived where provider != "grok" { refreshProvider(provider, reason: "provider-start") }
+        for provider in arrived { refreshProvider(provider, reason: "provider-start") }
         if !providers.isEmpty && (!wasActive || force) && !autoSuppressed {
             present()
         } else if providers.isEmpty && (wasActive || force) {
@@ -967,20 +1144,30 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
 
     private func applySlots(_ slots: [String: Provider]) {
         guard let view = usageView else { return }
-        var slots = slots
+        var slots = slots.filter { key, row in
+            let previous = view[key]
+            guard let readAt = row.readAt, let prior = previous.readAt else { return true }
+            return readAt >= prior
+        }
         // A cache-only reload made no request; keep the latest manual deferral it would otherwise erase.
         // An in-progress deferral ends only once this provider records a newer completed attempt.
-        for (key, previous) in [("week", view.claude), ("codex", view.codex)]
-        where slots[key]?.requestReason == "cache-only"
-            && (previous.deferredBy != "fetch_in_progress" || slots[key]?.lastAttemptAt == previous.lastAttemptAt) {
+        for key in slots.keys.sorted() {
+            let previous = view[key]
+            guard slots[key]?.requestReason == "cache-only",
+                  key != "grok" || (slots[key]?.signInChanged != true && !previous.signInChanged
+                      && slots[key]?.attemptStartedAt == previous.attemptStartedAt),
+                  previous.deferredBy != "fetch_in_progress" || slots[key]?.lastAttemptAt == previous.lastAttemptAt
+            else { continue }
             slots[key]?.requestReason = previous.requestReason
             slots[key]?.deferredBy = previous.deferredBy
             slots[key]?.deferredUntil = previous.deferredUntil
         }
-        let resets = view.show(claude: slots["week"], codex: slots["codex"])
+        let resets = view.show(slots)
         (stripItem?.view as? NSButton)?.image = stripGlyph(view.claude.week, view.codex.week)
         armReset(resets)
-        for (key, row) in slots { scheduleProvider(key == "week" ? "claude" : "codex", row: row) }
+        for provider in usageProviders {
+            if let row = slots[slotKey(provider)] { scheduleProvider(provider, row: row) }
+        }
         evaluateWarnings()
         updateHealth()
     }
@@ -1013,7 +1200,8 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         let windows = [view.claude, view.codex].flatMap { row in
             [("five_hour", row.five), ("seven_day", row.week)].map { kind, meter in
                 UsageWarningWindow(provider: row.name.lowercased(), kind: kind, percent: meter.pct, reset: meter.resetsAt,
-                    acquired: meter.fetchedAt?.timeIntervalSince1970, basis: meter.freshnessBasis, interval: row.pollInterval, fresh: meter.isFresh)
+                    acquired: meter.fetchedAt?.timeIntervalSince1970, basis: meter.freshnessBasis, interval: row.pollInterval,
+                    fresh: meter.isFresh, account: meter.warningAccount)
             }
         }
         let retries = Dictionary(uniqueKeysWithValues: [view.claude, view.codex].compactMap { row -> (String, Double)? in
@@ -1029,26 +1217,63 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         guard fd >= 0 else { event("cache-watch-unavailable"); return }
         let watcher = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename], queue: .main)
         watcher.setCancelHandler { close(fd) }
-        watcher.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.cacheDebounce?.cancel()
-            let task = DispatchWorkItem { [weak self] in self?.observeCache() }
-            self.cacheDebounce = task
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: task)
-        }
+        watcher.setEventHandler { [weak self] in self?.debounceCacheObservation() }
         cacheWatcher = watcher
         watcher.resume()
     }
 
+    private func watchDesktop() {
+        guard desktopWatcher == nil, let history = Runtime.desktopHistory else { return }
+        let fd = open(history.deletingLastPathComponent().path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        desktopStamp = desktopFileStamp(history)
+        let watcher = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .main)
+        watcher.setCancelHandler { close(fd) }
+        watcher.setEventHandler { [weak self] in
+            guard let self else { return }
+            let stamp = self.desktopFileStamp(history)
+            if stamp != self.desktopStamp {
+                self.desktopStamp = stamp
+                self.debounceCacheObservation()
+            }
+        }
+        desktopWatcher = watcher
+        watcher.resume()
+    }
+
+    private func desktopFileStamp(_ url: URL) -> DesktopStamp? {
+        guard let file = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let inode = file[.systemFileNumber] as? UInt64, let modified = file[.modificationDate] as? Date,
+              let bytes = file[.size] as? UInt64 else { return nil }
+        return DesktopStamp(inode: inode, modified: modified, bytes: bytes)
+    }
+
+    private func debounceCacheObservation() {
+        cacheDebounce?.cancel()
+        let task = DispatchWorkItem { [weak self] in self?.observeCache() }
+        cacheDebounce = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: task)
+    }
+
     private func observeCache() {
-        guard cacheReady, !observingCache else { return }
+        guard cacheReady, !observingCache else { cacheObservationPending = true; return }
         observingCache = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let slots = Self.readSlots(provider: "all", reason: "automatic", cacheOnly: true)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.observingCache = false
-                if let slots { self.applySlots(slots); self.event("cache-observed") }
+                if let slots {
+                    self.applySlots(slots)
+                    for provider in usageProviders {
+                        self.resolveTaps(provider, row: self.usageView?[slotKey(provider)], fromCache: true)
+                    }
+                    self.event("cache-observed")
+                }
+                if self.cacheObservationPending {
+                    self.cacheObservationPending = false
+                    self.debounceCacheObservation()
+                }
             }
         }
     }
@@ -1060,9 +1285,13 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
                 guard let self else { return }
                 if let slots { self.applySlots(slots); self.event("cache-render") }
                 self.cacheReady = true
+                if self.cacheObservationPending {
+                    self.cacheObservationPending = false
+                    self.debounceCacheObservation()
+                }
                 let queued = self.pending
                 self.pending.removeAll()
-                for provider in ["claude", "codex"] {
+                for provider in usageProviders {
                     self.refreshProvider(provider, reason: queued[provider] ?? "automatic",
                                          whilePaused: self.pendingWhilePaused.remove(provider) != nil)
                 }
@@ -1071,7 +1300,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     }
 
     private func refresh(reason: String = "automatic", whilePaused: Bool = false) {
-        for provider in ["claude", "codex"] { refreshProvider(provider, reason: reason, whilePaused: whilePaused) }
+        for provider in usageProviders { refreshProvider(provider, reason: reason, whilePaused: whilePaused) }
     }
 
     private func refreshProvider(_ provider: String, reason: String, whilePaused: Bool = false) {
@@ -1088,10 +1317,11 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         }
         providerTimers[provider]?.invalidate()
         inFlight.insert(provider)
-        if provider == "claude" { usageView?.claude.loading = true } else { usageView?.codex.loading = true }
+        usageView?[slotKey(provider)].loading = true
         usageView?.needsDisplay = true
         updateHealth()
         runningReason[provider] = reason
+        runningStarted[provider] = Date()
         event("refresh-start", provider: provider, detail: reason)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let slots = Self.readSlots(provider: provider, reason: reason)
@@ -1099,29 +1329,30 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
                 guard let self else { return }
                 self.inFlight.remove(provider)
                 self.runningReason.removeValue(forKey: provider)
-                if provider == "claude" { self.usageView?.claude.loading = false } else { self.usageView?.codex.loading = false }
+                self.runningStarted.removeValue(forKey: provider)
+                self.usageView?[slotKey(provider)].loading = false
                 self.usageView?.needsDisplay = true
                 if let slots {
                     self.applySlots(slots)
-                    let key = provider == "claude" ? "week" : "codex"
-                    let row = slots[key]
-                    if reason == "manual" {
-                        self.settleTap(provider, stale: row.map {
-                            $0.deferredBy ?? $0.currentFailure
-                                ?? ($0.five.isFresh && $0.week.isFresh ? nil : "retained_usage_not_fresh")
-                        } ?? "no_result")
-                    }
+                    let key = slotKey(provider)
+                    let row = provider == "grok" ? self.usageView?[key] : slots[key]
+                    // The tap joined Swift's reader process. If it made no
+                    // acquisition and returned only the automatic cooldown,
+                    // evaluate the reader's separate manual allowance once.
+                    let checkManual = reason != "manual" && row?.requestAttempted == false && row?.deferredBy == nil
+                        && self.taps.values.contains { $0.requirements[provider] != nil }
+                    if !checkManual { self.resolveTaps(provider, row: row) }
                     if reason == "manual", let row, let by = row.deferredBy {
                         // A deferred manual Refresh made no request; say so instead of "ok".
                         self.event("refresh-deferred", provider: provider, detail: "\(by) until=\(row.deferredUntil?.timeIntervalSince1970 ?? 0) next=\(row.nextRefreshAt?.timeIntervalSince1970 ?? 0)")
                     } else {
                         self.event("refresh-complete", provider: provider, detail: "\(row?.error ?? "ok") source=\(row?.source ?? "cache") retry=\(row?.retryAt?.timeIntervalSince1970 ?? 0) interval=\(row?.pollInterval ?? 0) next=\(row?.nextRefreshAt?.timeIntervalSince1970 ?? 0) five=\(row?.five.pct ?? -1) week=\(row?.week.pct ?? -1)")
                     }
+                    if checkManual { self.refreshProvider(provider, reason: "manual") }
                 } else {
-                    if provider == "claude" { self.usageView?.claude.currentFailure = "app_timeout" }
-                    else { self.usageView?.codex.currentFailure = "app_timeout" }
+                    self.usageView?[slotKey(provider)].currentFailure = "app_timeout"
                     self.event("refresh-timeout", provider: provider, detail: "failed/unknown; cache retained")
-                    if reason == "manual" { self.settleTap(provider, stale: "app_timeout") }
+                    self.resolveTaps(provider, row: nil)
                     self.scheduleProvider(provider, row: nil); self.updateHealth()
                 }
                 let queuedShow = self.pendingWhilePaused.remove(provider) != nil
@@ -1139,7 +1370,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     private func updateHealth() {
         guard let view = usageView else { return }
         let now = Date().timeIntervalSince1970
-        let descriptions = [view.claude, view.codex].map { healthDescription($0, now: now) }
+        let descriptions = usageProviders.map { healthDescription(view[slotKey($0)], now: now) }
         for (item, description) in zip(healthItems, descriptions) { item.title = description }
         statusItem?.button?.toolTip = descriptions.joined(separator: "\n")
     }
@@ -1167,7 +1398,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         guard let data = runOutput(scriptPath, arguments, timeout: cacheOnly ? 5 : (selected == "claude" ? 90 : 12)),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         var result: [String: Provider] = [:]
-        for key in ["week", "codex"] { if let row = provider(obj[key]) { result[key] = row } }
+        for key in usageProviders.map(slotKey) { if let row = provider(obj[key]) { result[key] = row } }
         return result.isEmpty ? nil : result
     }
 
@@ -1192,9 +1423,17 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
             requestInterval: (row["request_interval_seconds"] as? Double) ?? 60,
             currentFailure: (row["diagnostics"] as? [String: Any])?["current_failure"] as? String,
             requestReason: (row["request"] as? [String: Any])?["reason"] as? String,
+            requestAttempted: (row["request"] as? [String: Any])?["attempted"] as? Bool ?? false,
             deferredBy: (row["request"] as? [String: Any])?["deferred_by"] as? String,
             deferredUntil: snapshotDate((row["request"] as? [String: Any])?["deferred_until"]),
-            lastAttemptAt: snapshotDate((((row["diagnostics"] as? [String: Any])?["attempts"] as? [[String: Any]])?.last)?["completed_at"])
+            lastAttemptAt: snapshotDate(row["last_attempt_completed_at"]
+                ?? (((row["diagnostics"] as? [String: Any])?["attempts"] as? [[String: Any]])?.last)?["completed_at"]),
+            attemptStartedAt: snapshotDate(row["last_attempt_started_at"]),
+            serverRetryAt: snapshotDate(row["server_retry_at"]),
+            lastHTTPStatus: row["last_http_status"] as? Int,
+            readAt: row["read_at"] as? TimeInterval,
+            signInChanged: row["sign_in_changed"] as? Bool ?? false,
+            signInConfigured: row["sign_in_configured"] as? Bool ?? true
         )
     }
 
@@ -1217,7 +1456,11 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         } else {
             resets = nil
         }
-        return Meter(pct: pct, end: end, resetsAt: resets, color: parseColor(row["color"] as? String), fetchedAt: snapshotDate(row["fetched_at"]), observedAt: snapshotDate(row["observed_at"]), freshnessBasis: (row["freshness_basis"] as? String) ?? "unknown", isFresh: (row["is_fresh"] as? Bool) ?? false)
+        return Meter(pct: pct, end: end, resetsAt: resets, color: parseColor(row["color"] as? String),
+                     fetchedAt: snapshotDate(row["fetched_at"]), observedAt: snapshotDate(row["observed_at"]),
+                     freshnessBasis: row["freshness_basis"] as? String ?? "unknown",
+                     isFresh: row["is_fresh"] as? Bool ?? false, warningAccount: row["warning_account"] as? String,
+                     unavailableReason: row["unavailable_reason"] as? String, expired: row["expired"] as? Bool ?? false)
     }
 }
 
@@ -1230,8 +1473,11 @@ extension Agent {
         for row in raw["cases"] as! [[String: Any]] {
             guard let provider = provider(row["card"]) else { throw CocoaError(.coderInvalidValue) }
             let now = row["now"] as! Double
-            results.append(["case": row["case"]!, "label": healthLabel(provider, now: now) ?? NSNull(),
-                            "description": healthDescription(provider, now: now)])
+            let ages: [Any] = [provider.five, provider.week].map {
+                windowAgeLabel($0, interval: provider.pollInterval, now: now) as Any? ?? NSNull()
+            }
+            results.append(["case": row["case"]!, "empty": emptyProviderLabel(provider) as Any? ?? NSNull(),
+                            "ages": ages, "description": healthDescription(provider, now: now)])
         }
         try JSONSerialization.data(withJSONObject: results, options: .prettyPrinted).write(to: output, options: .atomic)
     }

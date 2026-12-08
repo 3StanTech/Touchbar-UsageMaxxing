@@ -14,6 +14,11 @@ struct UsageWarningWindow: Codable {
     var basis: String
     var interval: Double
     var fresh: Bool
+    var account: String?
+
+    var hasAcquisition: Bool {
+        ["api_acquisition", "desktop_acquisition", "app_server_acquisition"].contains(basis)
+    }
 
     func warningID(now: Double) -> String? {
         let threshold: Double
@@ -22,13 +27,24 @@ struct UsageWarningWindow: Codable {
         case "seven_day": threshold = 98
         default: return nil
         }
-        guard ["claude", "codex"].contains(provider), fresh, basis == "api_acquisition",
+        guard ["claude", "codex"].contains(provider), fresh, hasAcquisition, account?.isEmpty == false,
               interval == 30 || interval == 60,
               let percent, percent.isFinite, percent >= threshold, percent <= 100,
-              let reset, reset.isFinite, reset > now,
+              let reset, reset.isFinite, reset > now, reset <= now + (kind == "five_hour" ? 18_001 : 604_801),
               let acquired, acquired.isFinite, acquired > 0, acquired <= now,
-              now - acquired <= interval + 5 else { return nil }
+              now - acquired <= interval + 5,
+              acquired >= reset - (kind == "five_hour" ? 18_001 : 604_801) else { return nil }
         return "usage-limit.\(provider).\(kind).\(Int(reset))"
+    }
+
+    func matches(_ identifier: String, account other: String?, now: Double) -> Bool {
+        guard let account, other == nil || other == account,
+              let reset, reset > now else { return false }
+        let parts = identifier.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 || parts.count == 5, parts[0] == "usage-limit",
+              parts[1] == provider, parts[2] == kind,
+              let priorReset = Int(parts[3]), Double(priorReset) > now - 1 else { return false }
+        return abs(Double(priorReset) - Double(Int(reset))) <= 1
     }
 }
 
@@ -36,6 +52,7 @@ struct MonitoringReading: Codable {
     var percent: Double
     var acquired: Double
     var reset: Double
+    var account: String? = nil
 }
 
 struct MonitoringEpisode: Codable {
@@ -45,22 +62,31 @@ struct MonitoringEpisode: Codable {
 }
 
 struct UsageWarningLedger: Codable {
+    // Older builds ignore the additive fields and still read the base ledger.
     var version = 2
     var scheduled: [String: Double] = [:]
+    var intents: [String: Double] = [:]
+    var nativeSeen: [String: Double] = [:]
+    var warningAccounts: [String: String] = [:]
+    var delivery: [String: Double] = [:]
     var readings: [String: MonitoringReading] = [:]
     var episodes: [String: MonitoringEpisode] = [:]
-    enum CodingKeys: String, CodingKey { case version, scheduled, readings, episodes }
+    enum CodingKeys: String, CodingKey { case version, scheduled, intents, nativeSeen, warningAccounts, delivery, readings, episodes }
     init() {}
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let v = try c.decode(Int.self, forKey: .version)
-        guard v == 1 || v == 2 else { throw CocoaError(.fileReadCorruptFile) }
+        guard (1...3).contains(v) else { throw CocoaError(.fileReadCorruptFile) }
         scheduled = try c.decode([String: Double].self, forKey: .scheduled)
-        if v == 2 {
+        if v >= 2 {
             readings = try c.decode([String: MonitoringReading].self, forKey: .readings)
             episodes = try c.decode([String: MonitoringEpisode].self, forKey: .episodes)
         }
-        guard scheduled.values.allSatisfy({ $0.isFinite && $0 > 0 }),
+        intents = try c.decodeIfPresent([String: Double].self, forKey: .intents) ?? [:]
+        nativeSeen = try c.decodeIfPresent([String: Double].self, forKey: .nativeSeen) ?? [:]
+        warningAccounts = try c.decodeIfPresent([String: String].self, forKey: .warningAccounts) ?? [:]
+        delivery = try c.decodeIfPresent([String: Double].self, forKey: .delivery) ?? [:]
+        guard [scheduled, intents, nativeSeen, delivery].allSatisfy({ $0.values.allSatisfy { $0.isFinite && $0 > 0 } }),
               readings.values.allSatisfy({ $0.percent.isFinite && (0...100).contains($0.percent) && $0.acquired.isFinite && $0.acquired > 0 && $0.reset.isFinite }),
               episodes.allSatisfy({ ["claude", "codex"].contains($0.key) && $0.value.id.hasPrefix("usage-monitoring-gap/" + $0.key + "/") && !$0.value.affected.isEmpty && $0.value.affected.allSatisfy({ ["five_hour", "seven_day"].contains($0.key) && $0.value.isFinite && $0.value > 0 }) })
         else { throw CocoaError(.fileReadCorruptFile) }
@@ -74,20 +100,52 @@ struct UsageWarningLedger: Codable {
         try JSONEncoder().encode(self).write(to: url, options: .atomic)
     }
     mutating func remember(_ id: String, now: Double) {
-        scheduled[id] = now
-        scheduled = scheduled.filter { now - $0.value < 8 * 86400 }
+        if scheduled[id] == nil { scheduled[id] = now }
     }
+
+    func handled(_ window: UsageWarningWindow, now: Double) -> Bool {
+        [scheduled, intents, nativeSeen].contains { entries in
+            entries.keys.contains { window.matches($0, account: warningAccounts[$0], now: now) }
+        }
+    }
+
+    func nativeID(for period: String, inFlight: Bool = false) -> String {
+        if inFlight || scheduled[period] != nil || intents[period] != nil || nativeSeen[period] != nil {
+            return period + "." + UUID().uuidString
+        }
+        return period
+    }
+
+    mutating func recordNative(_ id: String, scheduledAt: Double?, deliveredAt: Double?, account: String?, now: Double) {
+        if let scheduledAt, scheduledAt > 0, scheduledAt <= now { remember(id, now: scheduledAt) }
+        intents.removeValue(forKey: id)
+        if nativeSeen[id] == nil { nativeSeen[id] = now }
+        if let deliveredAt, deliveredAt > 0, deliveredAt <= now, delivery[id] == nil { delivery[id] = deliveredAt }
+        if let account, id.hasPrefix("usage-limit.") { warningAccounts[id] = account }
+        for provider in episodes.keys where episodes[provider]?.id == id { episodes[provider]?.sent = true }
+    }
+
     mutating func observe(_ windows: [UsageWarningWindow], now: Double) {
         for w in windows {
-            guard ["claude", "codex"].contains(w.provider), ["five_hour", "seven_day"].contains(w.kind), w.basis == "api_acquisition",
+            guard ["claude", "codex"].contains(w.provider), ["five_hour", "seven_day"].contains(w.kind) else { continue }
+            let key = w.provider + "/" + w.kind
+            if readings[key]?.account != w.account { readings.removeValue(forKey: key) }
+            guard let account = w.account, w.hasAcquisition,
                   let pct = w.percent, pct.isFinite, (0...100).contains(pct),
                   let acquired = w.acquired, acquired.isFinite, acquired > 0, acquired <= now,
-                  let reset = w.reset, reset.isFinite, reset > now else { continue }
-            let key = w.provider + "/" + w.kind
-            if acquired > (readings[key]?.acquired ?? 0) { readings[key] = MonitoringReading(percent: pct, acquired: acquired, reset: reset) }
+                  acquired > (readings[key]?.acquired ?? 0) else { continue }
+            if let reset = w.reset, reset.isFinite, reset > now {
+                readings[key] = MonitoringReading(percent: pct, acquired: acquired, reset: reset, account: account)
+            } else {
+                readings.removeValue(forKey: key)
+            }
         }
-        readings = readings.filter { $0.value.reset > now && now - $0.value.acquired < 8 * 86400 }
+        readings = readings.filter { $0.value.account != nil && $0.value.reset > now && now - $0.value.acquired < 8 * 86400 }
         scheduled = scheduled.filter { now - $0.value < 8 * 86400 }
+        intents = intents.filter { now - $0.value < 8 * 86400 }
+        nativeSeen = nativeSeen.filter { now - $0.value < 8 * 86400 }
+        warningAccounts = warningAccounts.filter { scheduled[$0.key] != nil || intents[$0.key] != nil || nativeSeen[$0.key] != nil }
+        delivery = delivery.filter { scheduled[$0.key] != nil || nativeSeen[$0.key] != nil }
         for (provider, episode) in episodes {
             let remaining = episode.affected.filter { kind, acquired in
                 guard let reading = readings[provider + "/" + kind] else { return false }
@@ -120,6 +178,7 @@ final class UsageNotifications: NSObject, UNUserNotificationCenterDelegate {
     let ledgerURL: URL
     var ledger = UsageWarningLedger()
     var inFlight = Set<String>()
+    private var inFlightLimits: [String: String] = [:]
     var ready = false
     var status = "Usage notifications: checking permission"
     var changed: (() -> Void)?
@@ -153,14 +212,10 @@ final class UsageNotifications: NSObject, UNUserNotificationCenterDelegate {
     }
     func start() {
         Task { @MainActor in
-            let pending = await center.pendingNotificationRequests()
-            let delivered = await center.deliveredNotifications()
-            let ids = pending.map(\.identifier) + delivered.map { $0.request.identifier }
-            for id in ids where id.hasPrefix("usage-limit.") || id.hasPrefix("usage-monitoring-gap/") {
-                ledger.remember(id, now: Date().timeIntervalSince1970)
-                for provider in ["claude", "codex"] where ledger.episodes[provider]?.id == id { ledger.episodes[provider]?.sent = true }
+            await reconcileNativeNotifications()
+            for id in ledger.intents.keys {
+                report?("notification-delivery-unconfirmed", "\(id) scheduled=unknown delivered=unknown")
             }
-            if !ids.isEmpty && !ledgerError { save() }
             ready = true
             refreshPermission()
         }
@@ -209,16 +264,25 @@ final class UsageNotifications: NSObject, UNUserNotificationCenterDelegate {
         ledger.observe(windows, now: now)
         if before != (try? encoder.encode(ledger)), !save() { return }
         for window in windows {
-            guard let id = window.warningID(now: now), ledger.scheduled[id] == nil, !inFlight.contains(id) else { continue }
-            inFlight.insert(id)
+            guard let period = window.warningID(now: now), let account = window.account,
+                  !ledger.handled(window, now: now),
+                  !inFlightLimits.contains(where: { window.matches($0.key, account: $0.value, now: now) }) else { continue }
+            let id = ledger.nativeID(for: period, inFlight: inFlightLimits[period] != nil)
+            inFlightLimits[id] = account
             Task { @MainActor in
+                defer { inFlightLimits.removeValue(forKey: id) }
                 let settings = await center.notificationSettings()
+                let now = Date().timeIntervalSince1970
                 guard usageWarningAuthorized(settings.authorizationStatus), !ledgerError,
-                      self.windows.contains(where: { $0.warningID(now: Date().timeIntervalSince1970) == id }), ledger.scheduled[id] == nil else { inFlight.remove(id); return }
+                      let current = self.windows.first(where: {
+                          $0.warningID(now: now) != nil && $0.matches(id, account: account, now: now)
+                      }),
+                      !ledger.handled(current, now: now),
+                      let percent = current.percent, let reset = current.reset else { return }
                 let content = UNMutableNotificationContent()
-                content.title = "\(window.provider.capitalized) \(window.kind == "five_hour" ? "5-hour" : "weekly") usage warning"
-                content.body = "\(String(format: "%.1f", window.percent!))% used. Resets \(Date(timeIntervalSince1970: window.reset!).formatted(date: .abbreviated, time: .shortened))."
-                await schedule(id, content: content, provider: nil)
+                content.title = "\(current.provider.capitalized) \(current.kind == "five_hour" ? "5-hour" : "weekly") usage warning"
+                content.body = "\(String(format: "%.1f", percent))% used. Resets \(Date(timeIntervalSince1970: reset).formatted(date: .abbreviated, time: .shortened))."
+                await schedule(id, content: content, provider: nil, window: current)
             }
         }
         guard let activeSince else { return }
@@ -230,7 +294,8 @@ final class UsageNotifications: NSObject, UNUserNotificationCenterDelegate {
             // Membership must persist even when this provider's episode was already
             // sent or permission is temporarily unavailable.
             if beforeEpisode != (try? encoder.encode(ledger)), !save() { return }
-            guard usageWarningAuthorized(gapPermission), let id = prepared, !inFlight.contains(id) else { continue }
+            guard usageWarningAuthorized(gapPermission), let id = prepared,
+                  ledger.intents[id] == nil, !inFlight.contains(id) else { continue }
             inFlight.insert(id)
             let captured = generation
             Task { @MainActor in
@@ -271,23 +336,63 @@ final class UsageNotifications: NSObject, UNUserNotificationCenterDelegate {
             gapTimer?.tolerance = 0.05
         }
     }
-    private func schedule(_ id: String, content: UNMutableNotificationContent, provider: String?) async {
+    private func reconcileNativeNotifications() async {
+        let pending = await center.pendingNotificationRequests()
+        let delivered = await center.deliveredNotifications()
+        let now = Date().timeIntervalSince1970
+        var changed = false
+        for (request, date) in pending.map({ ($0, nil as Date?) }) + delivered.map({ ($0.request, $0.date as Date?) }) {
+            let id = request.identifier
+            guard id.hasPrefix("usage-limit.") || id.hasPrefix("usage-monitoring-gap/") else { continue }
+            let metadata = request.content.userInfo
+            let scheduledAt = metadata["scheduledAt"] as? Double
+            let acquired = metadata["acquiredAt"] as? Double
+            let deliveredAt = date?.timeIntervalSince1970
+            if ledger.intents[id] != nil || ledger.nativeSeen[id] == nil || (deliveredAt != nil && ledger.delivery[id] == nil) {
+                report?("notification-native-state", "\(id) acquired=\(evidence(acquired)) scheduled=\(evidence(scheduledAt)) delivered=\(evidence(deliveredAt))")
+                changed = true
+            }
+            ledger.recordNative(id, scheduledAt: scheduledAt, deliveredAt: deliveredAt,
+                                account: metadata["warningAccount"] as? String, now: now)
+        }
+        if changed, !ledgerError { save() }
+    }
+
+    private func evidence(_ time: Double?) -> String {
+        time.map { String(format: "%.3f", $0) } ?? "unknown"
+    }
+
+    private func schedule(_ id: String, content: UNMutableNotificationContent, provider: String?, window: UsageWarningWindow? = nil) async {
         defer { inFlight.remove(id) }
+        // A committed intent survives a crash between native add and the
+        // final ledger save. If delivery cannot be reconciled, keep the
+        // period reserved and report unknown evidence instead of re-sending.
+        ledger.intents[id] = Date().timeIntervalSince1970
+        if let account = window?.account { ledger.warningAccounts[id] = account }
+        guard save() else { return }
+        let scheduledAt = Date().timeIntervalSince1970
+        content.userInfo = ["scheduledAt": scheduledAt]
+        if let acquired = window?.acquired { content.userInfo["acquiredAt"] = acquired }
+        if let account = window?.account { content.userInfo["warningAccount"] = account }
         do {
             try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
-            ledger.remember(id, now: Date().timeIntervalSince1970)
+            ledger.intents.removeValue(forKey: id)
+            ledger.remember(id, now: scheduledAt)
             if let provider { ledger.episodes[provider]?.sent = true }
+            report?("notification-scheduled", "\(id) acquired=\(evidence(window?.acquired)) scheduled=\(evidence(scheduledAt)) delivered=unknown")
             guard save() else { return }
-            report?("notification-scheduled", id)
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(2))
-                let delivered = await center.deliveredNotifications()
-                let pending = await center.pendingNotificationRequests()
-                let ids = delivered.map { $0.request.identifier } + pending.map(\.identifier)
-                report?("notification-native-state", ids.sorted().joined(separator: ","))
+                await reconcileNativeNotifications()
             }
-        } catch { report?("notification-error", "native scheduling failed") }
+        } catch {
+            ledger.intents.removeValue(forKey: id)
+            ledger.warningAccounts.removeValue(forKey: id)
+            save()
+            report?("notification-error", "native scheduling failed")
+        }
     }
+
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         completionHandler([.banner, .list])
     }
@@ -299,6 +404,7 @@ func runNotificationRules(input: URL, output: URL) throws {
     let raw = try JSONSerialization.jsonObject(with: Data(contentsOf: input)) as! [String: Any]
     let cases = raw["cases"] as! [[String: Any]]
     let ledgerURL = output.deletingLastPathComponent().appendingPathComponent("rules-ledger.json")
+    if let seed = raw["seed"] { try JSONSerialization.data(withJSONObject: seed).write(to: ledgerURL, options: .atomic) }
     var ledger = try UsageWarningLedger.load(ledgerURL)
     var results = [[String: Any]]()
     for row in cases {
@@ -307,8 +413,13 @@ func runNotificationRules(input: URL, output: URL) throws {
         let window = try JSONDecoder().decode(UsageWarningWindow.self, from: data)
         let id = window.warningID(now: now)
         let authorization = UNAuthorizationStatus(rawValue: (row["authorization"] as? Int) ?? 2) ?? .notDetermined
-        let schedules = usageWarningAuthorized(authorization) && id != nil && ledger.scheduled[id!] == nil
-        if schedules { ledger.remember(id!, now: now); try ledger.save(ledgerURL) }
+        let schedules = usageWarningAuthorized(authorization) && id != nil && !ledger.handled(window, now: now)
+        if schedules, let id {
+            let uniqueID = ledger.nativeID(for: id)
+            ledger.remember(uniqueID, now: now)
+            ledger.warningAccounts[uniqueID] = window.account
+            try ledger.save(ledgerURL)
+        }
         ledger = try UsageWarningLedger.load(ledgerURL)
         results.append(["case": row["case"]!, "eligible": id != nil, "schedules": schedules])
     }
