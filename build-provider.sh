@@ -9,9 +9,11 @@ while (( $# )); do
   --output) APP="$2"; shift 2;;
   --test) TEST=1; shift;;
   --reader) READER="$2"; shift 2;;
-  *) print -u2 'Usage: build-provider.sh --output ABSOLUTE_PATH [--reader PATH] [--test --reader PATH]'; exit 2;;
+  *) print -u2 'Usage: build-provider.sh --output ABSOLUTE_PATH [--test --reader PATH]'; exit 2;;
  esac
 done
+# Only test builds take a reader: they run it from USAGE_TEST_READER. Real builds bundle this repository's reader.
+(( TEST )) || [[ -z "$READER" ]] || { print -u2 'Usage: build-provider.sh --output ABSOLUTE_PATH [--test --reader PATH]'; exit 2; }
 [[ -n "$APP" && "$APP" == /* && "$APP" == *.app ]] || { print -u2 'Explicit absolute .app output required'; exit 2; }
 APP="${APP:A}"
 for protected in "${ROOT}/UsageTouchBar.app" "${HOME}/Applications/UsageTouchBar.app"; do
@@ -26,17 +28,15 @@ if (( TEST )); then
  WORK="${WORK:A}"
  [[ "${APP:A}" == "${WORK}/"* && "${READER:A}" == "${WORK}/"* && -x "$READER" ]] || { print -u2 'Test outputs and reader must be under execution artifacts'; exit 2; }
  FLAGS=(-D PROVIDER_TEST)
-else
- # The app runs this reader and watches the cache beside it; default is the copy in this repository.
- READER="${READER:-${ROOT}/statusline/statusline.sh}"
- [[ -f "$READER" && -x "$READER" ]] || { print -u2 "Reader not found or not executable: ${READER}"; exit 2; }
 fi
 # The launcher is nested in the app and finds the UI from its own location.
 LAUNCHER_APP="${APP}/Contents/Library/LoginItems/UsageTouchBarLauncher.app"
 mkdir -p "${APP}/Contents/MacOS" "${LAUNCHER_APP}/Contents/MacOS"
 cp "${ROOT}/Info.plist" "${APP}/Contents/Info.plist"
 cp "${ROOT}/launcher/Info.plist" "${LAUNCHER_APP}/Contents/Info.plist"
-(( TEST )) || plutil -insert UsageReaderPath -string "${READER:A}" "${APP}/Contents/Info.plist"
+# The app runs its own copy of the reader; scripts belong in Resources, and the outer signature seals it.
+mkdir -p "${APP}/Contents/Resources"
+install -m 0755 "${ROOT}/statusline/statusline.sh" "${APP}/Contents/Resources/statusline.sh"
 if (( TEST )); then
  /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.agents.usagetouchbar.provider-verification' "${APP}/Contents/Info.plist"
  /usr/libexec/PlistBuddy -c 'Set :CFBundleName UsageVerification' "${APP}/Contents/Info.plist"

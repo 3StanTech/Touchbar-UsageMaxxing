@@ -79,10 +79,6 @@ def claude_home() -> Path:
     return Path(home) if home else Path.home() / ".claude"
 
 
-def project_dir() -> Path:
-    return Path(__file__).resolve().parent
-
-
 TEST_CONFIG = None
 TEST_CONFIG_PATH = None
 REFRESH_REASON = "automatic"
@@ -94,12 +90,14 @@ ATTEMPT = {}
 CLAUDE_ACTIVE_ACCOUNT = None
 CALLER = "touchbar"  # "statusline" for terminal status lines (any non-slots format)
 REQUEST_LOG_MAX_BYTES = 2_000_000
+# The app bundles this reader; the app and terminal status lines share this cache.
+PRODUCTION_CACHE = Path.home() / "Library/Application Support/UsageTouchBar/cache"
 
 
 def cache_file(name: str) -> Path:
     if TEST_CONFIG is not None:
         return Path(TEST_CONFIG["cache_dir"]) / name
-    return project_dir() / "cache" / name
+    return PRODUCTION_CACHE / name
 
 
 def load_stdin() -> dict:
@@ -499,6 +497,14 @@ def grok_weekly_snapshot(home: Path, *, terminal: bool = False, trigger: str = "
         if terminal:
             return {}
         note_request("grok", False)
+        # An expired sign-in keeps the same sign-in's reading until its week ends; it is
+        # shown as not fresh, with its age.
+        period_end = parse_expiry(cached.get("period_end"))
+        if (current_token and cached.get("credential_binding") == current_binding and
+                cached.get("percent") is not None and
+                period_end is not None and period_end > datetime.now(timezone.utc)):
+            return {**cached, "read_at": read_at, "error": "sign_in_required", "sign_in_unavailable": True,
+                    "sign_in_configured": True, "sign_in_changed": False}
         return {"error": "sign_in_required", "sign_in_changed": True, "sign_in_unavailable": True,
                 "sign_in_configured": current_token is not None, "read_at": read_at}
     changed = current_binding != binding
@@ -2733,7 +2739,7 @@ def configure_refresh(argv):
             parsed = urlparse(url)
             if parsed.scheme != "http" or not ipaddress.ip_address(parsed.hostname).is_loopback:
                 raise ValueError("Test endpoints must be literal HTTP loopback addresses")
-        if isolated(TEST_CONFIG.get("cache_dir"), "cache") == (project_dir() / "cache").resolve():
+        if isolated(TEST_CONFIG.get("cache_dir"), "cache") == PRODUCTION_CACHE.resolve():
             raise ValueError("Test cache must be isolated and absolute")
         if TEST_CONFIG.get("codex_app_server"):
             isolated(TEST_CONFIG["codex_app_server"], "Codex app-server fixture")
