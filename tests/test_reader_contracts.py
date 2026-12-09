@@ -565,12 +565,36 @@ def os_read_contracts():
         assert counts["keychain"] == 1 and counts["ps"] == 0, counts
         for _ in range(2):
             cached, counts = reads("claude", only=True)
-            assert counts == {"ps": 0, "keychain": 0, "desktop_observe": 0}, counts
+            assert counts == {"ps": 0, "ps_env": 0, "keychain": 0, "desktop_observe": 0}, counts
             assert cached["five_hour"]["warning_account"] == fetched["five_hour"]["warning_account"]
         f.desktop_samples([f.desktop_sample(fh=44, sd=46)])
         changed, counts = reads("claude", only=True)
         assert counts["desktop_observe"] == 1 and counts["keychain"] == 0 and changed["five_hour"]["pct"] == 44, counts
         passed("OS reads: a fetch reads the sign-in once; cache-only reads skip Desktop and the Keychain until Desktop changes")
+
+        # A changed terminal sign-in is a change too, even with Desktop's files untouched.
+        _, counts = reads("claude", only=True)
+        assert counts["desktop_observe"] == 0, counts
+        blob["claudeAiOauth"]["accessToken"] = "valid-access-next"
+        store.write_text(json.dumps(blob))
+        _, counts = reads("claude", only=True)
+        assert counts["desktop_observe"] == 1, counts
+        passed("OS reads: a sign-in store change makes the next cache-only read observe again")
+
+        reader = runpy.run_path(str(f.script))
+        namespace = reader["claude_keychain_blob"].__globals__
+        namespace["TEST_CONFIG"] = f.cfg
+        first = reader["claude_keychain_blob"]()["claudeAiOauth"]["accessToken"]
+        assert reader["claude_keychain_blob"]()["claudeAiOauth"]["accessToken"] == first
+        assert namespace["OS_READS"]["keychain"] == 1
+        switched = json.loads(store.read_text())
+        switched["claudeAiOauth"].update(accessToken="other-account-access",
+                                         accountUuid="12345678-0000-4000-8000-000000000098")
+        store.write_text(json.dumps(switched))
+        assert reader["claude_keychain_blob"]()["claudeAiOauth"]["accessToken"] == "other-account-access"
+        assert namespace["OS_READS"]["keychain"] == 2
+        store.write_text(json.dumps(blob))
+        passed("OS reads: the per-run sign-in memo re-reads when the store changes during a run")
 
         log = f.cache / "statusline-claude-requests.jsonl"
         f.advance("claude", age=120)
@@ -613,6 +637,21 @@ def terminal_write_contracts():
         assert (third.st_ino, third.st_mtime_ns) != (first.st_ino, first.st_mtime_ns)
         assert json.loads(path.read_text())["five_hour_percent"] == 91
         passed("terminal status line leaves an unchanged Claude cache untouched and writes a changed percentage")
+
+        reader = runpy.run_path(str(f.script))
+        reader["remember_claude_limits"].__globals__["TEST_CONFIG"] = f.cfg
+        desktop_only = {}
+        for window, pct, end in (("five_hour", "five_hour_percent", "five_hour_end"), ("seven_day", "percent", "period_end")):
+            desktop_only.update({pct: 33, end: iso(reset), window + "_reading_source": "claude_desktop",
+                                 window + "_freshness_basis": "desktop_acquisition"})
+        path.write_text(json.dumps(desktop_only))
+        before = os.stat(path)
+        reader["remember_claude_limits"]({"five_hour": {"used_percentage": 90, "resets_at": reset},
+                                          "seven_day": {"used_percentage": 91, "resets_at": reset}})
+        after = os.stat(path)
+        assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+        assert json.loads(path.read_text()) == desktop_only
+        passed("terminal status line never rewrites a Desktop-only Claude cache, not even its source label")
     finally:
         f.close()
 

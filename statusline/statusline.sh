@@ -88,7 +88,7 @@ OPERATION_END = None
 ATTEMPT = {}
 CLAUDE_ACTIVE_ACCOUNT = None
 # Real (non-memoised) OS probes this run: evidence that each runs at most once.
-OS_READS = {"ps": 0, "keychain": 0, "desktop_observe": 0}
+OS_READS = {"ps": 0, "ps_env": 0, "keychain": 0, "desktop_observe": 0}
 # One reader run lasts at most the Claude operation budget, so these per-run
 # memos are never older than that. Only the Keychain memo is ever cleared.
 OS_MEMO: dict = {}
@@ -1072,13 +1072,16 @@ def provider_deadline(snap, meta, interval):
     # Budget covers automatic callers even with partial/unknown native windows.
     due = number(meta.get("next_attempt_at"))
     now = time.time()
-    valid = [number(snap.get(w + "_fetched_at")) for w, _, e in WINDOW_FIELDS
-             if (snap.get(w + "_freshness_basis") in ("api_acquisition", "app_server_acquisition")
-                 and 0 < number(snap.get(w + "_fetched_at")) <= now)
-             or desktop_sample_defers(snap, w, e, now)]
+    valid = [number(snap.get(w + "_fetched_at")) for w, _, _ in WINDOW_FIELDS
+             if snap.get(w + "_freshness_basis") in ("api_acquisition", "app_server_acquisition")
+             and 0 < number(snap.get(w + "_fetched_at")) <= now]
+    desktop = [number(snap.get(w + "_fetched_at")) for w, _, e in WINDOW_FIELDS if desktop_sample_defers(snap, w, e, now)]
     has_error = bool(snap.get("error") or meta.get("current_failure"))
     if valid and not has_error:
         due = max(due, min(valid) + interval)
+    if desktop and not has_error:
+        # A fresh Desktop sample only ever extends the deadline.
+        due = max(due, min(desktop) + interval)
     if not has_error and any(number(snap.get("fetched_at")) < end.timestamp() <= now for _, _, e in WINDOW_FIELDS if (end := parse_expiry(snap.get(e))) is not None):
         # A reset invalidates the normal freshness deadline, never a backoff.
         due = min(due, now)
@@ -1413,13 +1416,15 @@ def claude_file_oauth() -> dict | None:
 
 
 def claude_keychain_blob(*, fresh: bool = False) -> dict | None:
-    """The terminal sign-in, read at most once per run. `fresh` re-reads it:
-    renewal must see a token another process renewed under the refresh lock."""
-    if not fresh and "keychain" in OS_MEMO:
-        blob = OS_MEMO["keychain"]
-        return json.loads(json.dumps(blob)) if blob is not None else None
-    blob = read_keychain_blob()
-    OS_MEMO["keychain"] = blob
+    """The terminal sign-in, read once per run unless its keychain file changes.
+    `fresh` re-reads it: renewal must see a token another process renewed
+    under the refresh lock."""
+    stamp = keychain_stamp()
+    memo = OS_MEMO.get("keychain")
+    if fresh or memo is None or memo[0] != stamp:
+        # A changed keychain file can mean another sign-in: read it again.
+        memo = OS_MEMO["keychain"] = (stamp, read_keychain_blob())
+    blob = memo[1]
     return json.loads(json.dumps(blob)) if blob is not None else None
 
 
@@ -1562,6 +1567,7 @@ def scan_desktop_oauth() -> list[dict]:
     found = []
     try:
         for pid in sorted(desktop_code_pids(), reverse=True)[:4]:
+            OS_READS["ps_env"] += 1
             try:
                 env = subprocess.check_output(
                     ["/bin/ps", "eww", "-p", str(pid), "-o", "command="],
@@ -1660,7 +1666,10 @@ def desktop_windows(path, org, now):
     return latest
 
 
-def observe_claude_desktop(path):
+def observe_claude_desktop(path, stamp=None):
+    """Merge Desktop samples into the cache. With `stamp` (the Desktop and sign-in
+    file stamp taken before observing), also record it with the account found,
+    under the same lock, and only if those files did not change meanwhile."""
     global CLAUDE_ACTIVE_ACCOUNT
     cached = read_json(path) or {}
     history, org, binding = claude_desktop_context()
@@ -1669,44 +1678,58 @@ def observe_claude_desktop(path):
     # nor acquire the provider fetch lock.
     samples = desktop_windows(history, org, time.time()) if history else {}
     desktop_present = any(cached.get(window + "_reading_source") == "claude_desktop" for window in WINDOW_DURATION)
-    if not samples and not desktop_present:
+    merges = bool(samples or desktop_present)
+    if not merges and stamp is None:
         return True
     with cache_lock(path, blocking=False) as locked:
         if not locked:
             return False
-        current = read_json(path) or {}
-        before = current.copy()
-        now = time.time()
-        for window, pct_key, end_key in WINDOW_FIELDS:
-            previous = current.get(window + "_account")
-            keys = window_keys(window, pct_key, end_key)
-            if current.get(window + "_reading_source") == "claude_desktop" and (history is None or previous != binding):
-                for key in keys: current.pop(key, None)
-            elif previous and binding and previous != binding:
-                for key in keys: current.pop(key, None)
-            if window not in samples:
-                continue
-            stamp, value = samples[window]
-            if stamp <= number(current.get(window + "_fetched_at")):
-                continue
-            end = parse_expiry(current.get(end_key))
-            reset_anchor = number(current.get(window + "_reset_acquired_at"))
-            reset_proven = False
-            if end and binding == previous:
-                reset = end.timestamp()
-                begin = reset - WINDOW_DURATION[window]
-                reset_proven = now < reset and begin <= min(stamp, reset_anchor) <= max(stamp, reset_anchor) < reset
-            current.update(dict(zip(keys, (
-                value, end.isoformat() if reset_proven else None, stamp, stamp,
-                "desktop_acquisition", "claude_desktop", binding, reset_anchor if reset_proven else None,
-            ))))
-        if binding:
-            current["active_account"] = binding
-        elif desktop_present:
-            current.pop("active_account", None)
-        if current != before:
-            write_cache(path, current)
+        if stamp is not None and desktop_stamp() != stamp:
+            # Desktop or the sign-in changed while observing; the next read observes again.
+            return False
+        if merges:
+            merge_desktop_samples(path, history, binding, samples, desktop_present)
+        if stamp is not None:
+            record = {"stamp": stamp, "active_account": binding}
+            if read_json(desktop_stamp_path()) != record:
+                write_cache(desktop_stamp_path(), record)
     return True
+
+
+def merge_desktop_samples(path, history, binding, samples, desktop_present):
+    """Under the cache lock: Desktop samples replace older readings of the same account."""
+    current = read_json(path) or {}
+    before = current.copy()
+    now = time.time()
+    for window, pct_key, end_key in WINDOW_FIELDS:
+        previous = current.get(window + "_account")
+        keys = window_keys(window, pct_key, end_key)
+        if current.get(window + "_reading_source") == "claude_desktop" and (history is None or previous != binding):
+            for key in keys: current.pop(key, None)
+        elif previous and binding and previous != binding:
+            for key in keys: current.pop(key, None)
+        if window not in samples:
+            continue
+        stamp, value = samples[window]
+        if stamp <= number(current.get(window + "_fetched_at")):
+            continue
+        end = parse_expiry(current.get(end_key))
+        reset_anchor = number(current.get(window + "_reset_acquired_at"))
+        reset_proven = False
+        if end and binding == previous:
+            reset = end.timestamp()
+            begin = reset - WINDOW_DURATION[window]
+            reset_proven = now < reset and begin <= min(stamp, reset_anchor) <= max(stamp, reset_anchor) < reset
+        current.update(dict(zip(keys, (
+            value, end.isoformat() if reset_proven else None, stamp, stamp,
+            "desktop_acquisition", "claude_desktop", binding, reset_anchor if reset_proven else None,
+        ))))
+    if binding:
+        current["active_account"] = binding
+    elif desktop_present:
+        current.pop("active_account", None)
+    if current != before:
+        write_cache(path, current)
 
 
 def desktop_files():
@@ -1718,6 +1741,19 @@ def desktop_files():
     return desktop / "plan-usage-history.json", desktop / "config.json"
 
 
+def keychain_files():
+    """Files whose change can mean a different terminal sign-in. The login
+    keychain file changes whenever an item in it is written."""
+    if TEST_CONFIG is not None:
+        store = TEST_CONFIG.get("claude_store_file")
+        return [Path(store)] if store else []
+    return [Path.home() / "Library/Keychains/login.keychain-db"]
+
+
+def keychain_stamp():
+    return [file_stamp(path) for path in keychain_files()]
+
+
 def file_stamp(path):
     try:
         st = os.stat(path) if path is not None else None
@@ -1727,10 +1763,12 @@ def file_stamp(path):
 
 
 def desktop_stamp() -> dict:
-    """Which Desktop history and config file contents an observation saw.
-    A config change is how a Desktop account switch shows up."""
+    """Which Desktop history and config files and which terminal sign-in an
+    observation saw. A config change is how a Desktop account switch shows up;
+    the sign-in files cover the account when Desktop Code is not running."""
     history, config = desktop_files()
-    return {"history": file_stamp(history), "config": file_stamp(config)}
+    return {"history": file_stamp(history), "config": file_stamp(config),
+            "sign_in": keychain_stamp() + ([] if TEST_CONFIG is not None else [file_stamp(claude_home() / ".credentials.json")])}
 
 
 def desktop_stamp_path() -> Path:
@@ -1738,16 +1776,10 @@ def desktop_stamp_path() -> Path:
 
 
 def observe_desktop(path, stamp=None):
-    """Observe Desktop, then record the files and active account it saw.
-    The stamp is taken first, so a change during observation is seen next time."""
-    stamp = desktop_stamp() if stamp is None else stamp
+    """Observe Desktop and record the files and active account it saw. The stamp
+    is taken first, so a change during observation is seen by the next read."""
     OS_READS["desktop_observe"] += 1
-    if not observe_claude_desktop(path):
-        return  # another writer held the cache; the next read observes again
-    record = {"stamp": stamp, "active_account": CLAUDE_ACTIVE_ACCOUNT}
-    stamp_path = desktop_stamp_path()
-    if read_json(stamp_path) != record:
-        write_cache(stamp_path, record)
+    observe_claude_desktop(path, desktop_stamp() if stamp is None else stamp)
 
 
 def observe_desktop_if_changed(path):
@@ -2067,7 +2099,7 @@ def remember_claude_limits(limits: dict, payload: dict | None = None) -> None:
     path = cache_file("statusline-claude-weekly.json")
     with cache_lock(path):
         current = read_json(path) or {}
-        before = dict(current)
+        changed = False
         for src, pct_key, end_key in WINDOW_FIELDS:
             if pct_key not in snap or current.get(src + "_reading_source") == "claude_desktop": continue
             # Unchanged native replay must not erase a trusted API acquisition,
@@ -2076,8 +2108,9 @@ def remember_claude_limits(limits: dict, payload: dict | None = None) -> None:
                 continue
             for key in window_keys(src, pct_key, end_key):
                 current[key] = snap[key]
-        current.setdefault("source", "claude_code")
-        if current != before:
+            changed = True
+        if changed:
+            current.setdefault("source", "claude_code")
             write_cache(path, current)
 
 def fetch_claude_weekly() -> dict | None:

@@ -90,7 +90,10 @@ def fast(root):
     assert reader.provider_deadline(desktop(1), {**due, 'recovery_next_at': now + 400}, 60) == now + 400
     assert reader.provider_deadline(desktop(1), {**due, 'current_failure': 'rate_limited'}, 60) == now - 1
     assert reader.provider_deadline({**desktop(1), 'error': 'rate_limited', 'retry_at': now + 90}, due, 60) == now + 90
-    checks.append('Desktop deferral: only a <60 s, account-matched sample with a known reset delays the poll; never earlier, '
+    mixed = {**desktop(15), 'seven_day_fetched_at': now - 5, 'seven_day_freshness_basis': 'api_acquisition'}
+    assert near(reader.provider_deadline(mixed, due, 60), now + 55, .5)
+    checks.append('Desktop deferral: only a <60 s, account-matched sample with a known reset delays the poll; never earlier '
+                  '(an older Desktop sample beside a newer API reading keeps the API deadline), '
                   'never past server Retry-After or recovery spacing, and not while an error stands')
 
     f = Fixture(SCRIPT, root, 'fast-fixture'); out = {}

@@ -437,6 +437,18 @@ def claude_desktop_stamp_and_deferral():
         assert row['seven_day']['pct'] is None
         passed('Desktop stamp: an identity change re-observes and drops the Desktop association')
 
+        # An observation whose inputs changed before it took the cache lock writes nothing.
+        f.desktop_samples([f.desktop_sample(fh=81, sd=53)])
+        reader = runpy.run_path(str(SCRIPT))
+        namespace = reader['observe_claude_desktop'].__globals__
+        namespace.update(TEST_CONFIG=json.loads(f.config.read_text()), TEST_CONFIG_PATH=f.config)
+        cache_before, stamp_before = (f.cache / 'statusline-claude-weekly.json').read_bytes(), stamp_file.read_bytes()
+        stale = dict(reader['desktop_stamp'](), history=[0, 0, 0, 0])
+        assert reader['observe_claude_desktop'](f.cache / 'statusline-claude-weekly.json', stale) is False
+        assert (f.cache / 'statusline-claude-weekly.json').read_bytes() == cache_before
+        assert stamp_file.read_bytes() == stamp_before
+        passed('Desktop stamp: an observation whose files changed meanwhile writes neither readings nor stamp')
+
         path = f.cache / 'statusline-claude-weekly.json'
 
         def desktop_round(sample_age, *, drop_reset=False):
@@ -495,10 +507,20 @@ def claude_desktop_process_layout():
                        for pid, ppid, owner, path in processes)
     signatures = {11: 'com.anthropic.claudefordesktop', 13: 'com.anthropic.claude-code'}
     detect = reader['desktop_code_pids']
-    with patch.object(subprocess, 'check_output', return_value=output):
+    calls = []
+
+    def ps(args, **_):
+        calls.append(args[1])
+        return output if args[1] == '-axo' else 'claude CLAUDE_CODE_ENTRYPOINT=cli'
+
+    with patch.object(subprocess, 'check_output', side_effect=ps):
         with patch.dict(detect.__globals__, signed_claude_process=lambda pid, label: signatures.get(pid) == label):
             assert detect() == [13, 14]
+            assert detect() == [13, 14] and reader['claude_desktop_oauth']() == [] and reader['claude_desktop_oauth']() == []
+    assert calls == ['-axo', 'eww', 'eww'], calls
+    assert detect.__globals__['OS_READS']['ps'] == 1 and detect.__globals__['OS_READS']['ps_env'] == 2
     passed('Desktop Code keeps the legacy layout and requires same-user signed ancestry for the slot layout')
+    passed('OS reads: one process scan and one environment probe per Desktop Code process per run, all counted')
 
 
 if __name__ == '__main__':
