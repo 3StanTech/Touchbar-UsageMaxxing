@@ -16,6 +16,8 @@ BUNDLED_READER="${APP}/Contents/Resources/statusline.sh"
 NEW_CACHE="${HOME}/Library/Application Support/UsageTouchBar/cache"
 # Written once an older install's cache has been imported into NEW_CACHE.
 IMPORT_MARKER="${HOME}/Library/Application Support/UsageTouchBar/legacy-cache-imported"
+# Names that older cache until its import completes, so an interrupted install resumes it.
+PENDING_NOTE="${HOME}/Library/Application Support/UsageTouchBar/legacy-cache-pending"
 
 # Empty output, not a failure, when the agent is not loaded (pipefail would otherwise end the script).
 loaded_program() { launchctl print "${DOMAIN}/${LABEL}" 2>/dev/null | awk -F' = ' '/^\tprogram = /{print $2; exit}' || true; }
@@ -80,8 +82,8 @@ mkdir -p "${APP:h}" "${PLIST:h}"
 STAGE="$(mktemp -d "${APP:h}/.UsageTouchBar-install.XXXXXX")"
 preparing=0
 LINK_STAGE="${STATUSLINE_LINK}.installing.$$"
-IMPORT_STAGE="${NEW_CACHE:h}/.cache-import.$$"
-trap 'rm -rf "$STAGE" "$IMPORT_STAGE"; rm -f "$LINK_STAGE"; if (( preparing )) && [[ -n "${RECOVERY:-}" ]]; then rm -rf "$RECOVERY"; fi' EXIT
+# Also the cache step's temporary files, all named .legacy-import.<this PID>.*.
+trap 'rm -rf "$STAGE"; rm -f -- "$LINK_STAGE" "$NEW_CACHE"/.legacy-import.$$.*(DN) "${NEW_CACHE:h}"/.legacy-import.$$.*(DN); if (( preparing )) && [[ -n "${RECOVERY:-}" ]]; then rm -rf "$RECOVERY"; fi' EXIT
 NEW_APP="${STAGE}/UsageTouchBar.app"
 "${ROOT}/build-provider.sh" --output "$NEW_APP"
 [[ -x "${NEW_APP}/Contents/MacOS/UsageTouchBar" && -x "${NEW_APP}/${LAUNCHER#${APP}/}" ]] \
@@ -111,6 +113,251 @@ cat > "${STAGE}/agent.plist" <<PLIST
 PLIST
 plutil -lint -s "${STAGE}/agent.plist"
 
+# Older installs read through a checkout's reader and kept the cache beside it. One step owns
+# importing that cache and switching the terminal link: `prepare` finds the old cache and notes
+# it, `import` copies it and publishes the link, `undo` reverses exactly what `import` recorded
+# in RECOVERY. The old folder is never written.
+cache_step() {
+ /usr/bin/python3 - "$1" "${RECOVERY}/cache-step.json" "${APP}/Contents/Info.plist" "$OLD_CACHE" "$NEW_CACHE" \
+  "$LINK_STAGE" "$STATUSLINE_LINK" "${RECOVERY}/previous-link" "$IMPORT_MARKER" "$PENDING_NOTE" "$$" <<'PY'
+import errno, fcntl, json, os, plistlib, shutil, stat, sys, time
+
+mode, state_path, info, old, cache, staged, link, backup, marker, pending, tag = sys.argv[1:]
+# Errors that mean "not a regular file" when opening without following links or blocking.
+NOT_REGULAR = (errno.ELOOP, errno.ENXIO, errno.EOPNOTSUPP)
+state = {"link_published": False, "cache_created": False, "imported": [], "marker_written": False, "pending_removed": None}
+
+
+def save():
+    with open(state_path + ".tmp", "w") as handle:
+        json.dump(state, handle)
+    os.replace(state_path + ".tmp", state_path)
+
+
+def temporary(path):
+    """A fresh temporary name beside path. A stale one from a killed run may share its inode
+    with a published file, so only its name is removed, never its content rewritten."""
+    tmp = os.path.join(os.path.dirname(path), ".legacy-import." + tag + "." + os.path.basename(path))
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    return tmp
+
+
+def write_note(path, text):
+    # Rename never nests: a folder at path makes it fail.
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = temporary(path)
+    try:
+        with open(tmp, "x") as handle:
+            handle.write(text + "\n")
+        os.replace(tmp, path)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+
+
+def read_note(path):
+    try:
+        with open(path) as handle:
+            return handle.read().rstrip("\n")
+    except FileNotFoundError:
+        return ""
+
+
+def hold_locks(folder):
+    """LOCK_EX on every regular *.lock in folder, held until the caller closes the descriptors.
+    Opens read-only without following links or blocking, so it never creates a lock or waits on
+    a FIFO. It never waits while holding: on a busy lock it releases all and tries again, since
+    a reader may hold one lock while it waits for another."""
+    deadline = time.monotonic() + 20
+    held, skipped = {}, set()
+    while True:
+        fresh = sorted(name for name in os.listdir(folder)
+                       if name.endswith(".lock") and name not in held and name not in skipped)
+        if not fresh:
+            return held  # a re-scan found no new lock
+        busy = None
+        for name in fresh:
+            try:
+                fd = os.open(os.path.join(folder, name), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                if error.errno not in NOT_REGULAR:
+                    raise
+                skipped.add(name)
+                continue
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                skipped.add(name)
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                busy = name
+                break
+            held[name] = fd
+        if busy:
+            for fd in held.values():
+                os.close(fd)
+            held.clear()
+            if time.monotonic() > deadline:
+                sys.exit("An old usage reader still holds " + busy + " after 20 seconds.")
+            time.sleep(0.1)
+
+
+def import_files(folder):
+    """Copies each regular file except locks; a name the new cache already has is kept."""
+    for name in sorted(os.listdir(folder)):
+        if name.endswith(".lock"):
+            continue
+        tmp = temporary(os.path.join(cache, name))
+        try:
+            source = os.open(os.path.join(folder, name), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            if error.errno not in NOT_REGULAR:
+                raise
+            continue
+        try:
+            meta = os.fstat(source)
+            if not stat.S_ISREG(meta.st_mode):
+                continue
+            with open(source, "rb", closefd=False) as src, open(tmp, "xb") as dst:
+                shutil.copyfileobj(src, dst)
+                os.fchmod(dst.fileno(), stat.S_IMODE(meta.st_mode))
+                copied = os.fstat(dst.fileno())
+            os.utime(tmp, ns=(meta.st_atime_ns, meta.st_mtime_ns))
+            try:
+                os.link(tmp, os.path.join(cache, name))  # never replaces an existing name
+            except FileExistsError:
+                continue
+            state["imported"].append({"name": name, "inode": copied.st_ino, "device": copied.st_dev})
+            save()
+        finally:
+            os.close(source)
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+
+
+def publish_link():
+    try:
+        if stat.S_ISDIR(os.lstat(link).st_mode):
+            sys.exit(link + " is a folder; move it away and install again.")
+    except FileNotFoundError:
+        pass
+    os.replace(staged, link)
+    state["link_published"] = True
+    save()
+
+
+if mode == "prepare":
+    # The installed app's recorded reader names the old cache; else a note from an interrupted run.
+    if os.path.lexists(marker):
+        sys.exit(0)
+    candidates = []
+    try:
+        with open(info, "rb") as handle:
+            reader = plistlib.load(handle).get("UsageReaderPath")
+        if isinstance(reader, str):
+            candidates.append(os.path.join(os.path.dirname(reader), "cache"))
+    except (OSError, ValueError):
+        pass
+    candidates.append(read_note(pending))
+    found = next((path for path in candidates if os.path.isabs(path) and os.path.isdir(path)), "")
+    if found:
+        write_note(pending, found)
+    print(found)
+elif mode == "import":
+    save()
+    if not old:
+        publish_link()
+        sys.exit(0)
+    held = hold_locks(old)
+    try:
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        try:
+            os.mkdir(cache)
+            state["cache_created"] = True
+            save()
+        except FileExistsError:
+            if not os.path.isdir(cache):
+                raise
+        import_files(old)
+        # Terminal status lines move to the new reader only once the cache is seeded.
+        publish_link()
+        write_note(marker, old)
+        state["marker_written"] = True
+        save()
+        if os.path.lexists(pending):
+            os.unlink(pending)
+            state["pending_removed"] = old
+            save()
+    finally:
+        # Accepted: an old reader already blocked on one of these locks writes the old cache after release.
+        for fd in held.values():
+            os.close(fd)
+elif mode == "undo":
+    try:
+        with open(state_path) as handle:
+            state = json.load(handle)
+    except FileNotFoundError:
+        sys.exit(0)  # the import step never started
+
+    def restore_link():
+        if not state["link_published"]:
+            return
+        if os.path.lexists(backup):
+            # Copied beside the link first, so the rename stays on one volume.
+            if os.path.lexists(staged):
+                os.unlink(staged)
+            shutil.copy2(backup, staged, follow_symlinks=False)
+            os.replace(staged, link)
+        elif os.path.lexists(link):
+            os.unlink(link)
+
+    def remove_imported():
+        for row in state["imported"]:
+            path = os.path.join(cache, row["name"])
+            try:
+                current = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            # A reader that replaced the file since owns it now.
+            if (current.st_ino, current.st_dev) == (row["inode"], row["device"]):
+                os.unlink(path)
+
+    def remove_marker():
+        if state["marker_written"] and os.path.lexists(marker):
+            os.unlink(marker)
+
+    def keep_pending():
+        if state["pending_removed"]:
+            write_note(pending, state["pending_removed"])  # the next run imports again
+
+    def remove_cache():
+        if state["cache_created"]:
+            try:
+                os.rmdir(cache)
+            except OSError as error:
+                if error.errno not in (errno.ENOTEMPTY, errno.ENOENT):
+                    raise
+
+    failures = []
+    for action in (restore_link, remove_imported, remove_marker, keep_pending, remove_cache):
+        try:
+            action()
+        except OSError as error:
+            failures.append(str(error))
+    if failures:
+        sys.exit("Undoing the cache import failed: " + "; ".join(failures))
+else:
+    sys.exit("unknown cache step " + mode)
+PY
+}
+
 # Rollback state is prepared before anything is stopped. It lives outside STAGE, so the
 # exit cleanup can never delete it once the swap begins; it is removed after a clean install
 # or restore, and also when preparation fails before anything has been stopped.
@@ -127,59 +374,9 @@ sed "s|<string>${LAUNCHER}</string>|<string>${previous_program:-$LAUNCHER}</stri
 mkdir -p "${STATUSLINE_LINK:h}"
 if [[ -e "$STATUSLINE_LINK" || -L "$STATUSLINE_LINK" ]]; then cp -Pp "$STATUSLINE_LINK" "${RECOVERY}/previous-link"; fi
 ln -sfn "$BUNDLED_READER" "$LINK_STAGE"
-# Older installs read through a checkout's reader and kept the cache beside it. Its throttle
-# state and request logs are imported once (IMPORT_MARKER); the old folder is never changed.
+# The old cache, unless already imported (IMPORT_MARKER); noted now so an interrupted run resumes.
 OLD_CACHE=''
-if [[ ! -e "$IMPORT_MARKER" && -f "${APP}/Contents/Info.plist" ]]; then
- OLD_READER="$(plutil -extract UsageReaderPath raw "${APP}/Contents/Info.plist" 2>/dev/null || true)"
- [[ -z "$OLD_READER" || ! -d "${OLD_READER:h}/cache" ]] || OLD_CACHE="${OLD_READER:h}/cache"
-fi
-# Exactly what this run changed, so restore() undoes only that.
-link_swapped=0
-created_cache_dir=0
-created_marker=0
-imported=()
-
-# Waits until no old reader holds a lock in the old cache (an in-flight terminal request
-# finishes writing first). Opens the lock files read-only and never creates one.
-drain_old_cache() {
- python3 - "$OLD_CACHE" <<'PY'
-import fcntl, glob, os, sys, time
-deadline = time.monotonic() + 20
-for path in sorted(glob.glob(os.path.join(sys.argv[1], "*.lock"))):
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() > deadline:
-                    sys.exit("An old usage reader still holds " + os.path.basename(path))
-                time.sleep(0.1)
-    finally:
-        os.close(fd)
-PY
-}
-
-# Copies the old cache's files that the new cache does not have yet; never replaces a file.
-import_old_cache() {
- local file name
- drain_old_cache || return 1
- [[ -d "$NEW_CACHE" ]] || { mkdir -p "$NEW_CACHE" && created_cache_dir=1; } || return 1
- mkdir "$IMPORT_STAGE" || return 1
- # "/." copies the folder's contents, also when the old cache is itself a symlink.
- cp -Rp "${OLD_CACHE}/." "$IMPORT_STAGE" || return 1
- for file in "$IMPORT_STAGE"/*(DN); do
-  name="${file:t}"
-  [[ -e "${NEW_CACHE}/${name}" || -L "${NEW_CACHE}/${name}" ]] && continue
-  mv -n "$file" "${NEW_CACHE}/${name}" || return 1
-  imported+=("${NEW_CACHE}/${name}")
- done
- rm -rf "$IMPORT_STAGE" || return 1
- print -r -- "${OLD_CACHE}" > "$IMPORT_MARKER" || return 1
- created_marker=1
-}
+OLD_CACHE="$(cache_step prepare)"
 
 previous_pid=''
 swap() {
@@ -190,11 +387,8 @@ swap() {
  mv "$NEW_APP" "$APP" || return 1
  cp "${STAGE}/agent.plist" "$PLIST" || return 1
  chmod 644 "$PLIST" || return 1
- # Terminal status lines move to the new reader before the import, so no new old-reader
- # request starts while the old cache is copied.
- mv -f "$LINK_STAGE" "$STATUSLINE_LINK" || return 1
- link_swapped=1
- if [[ -n "$OLD_CACHE" ]]; then import_old_cache || return 1; fi
+ # Imports the old cache under its readers' locks, then moves terminal status lines to the new reader.
+ cache_step import || return 1
  launchctl bootstrap "$DOMAIN" "$PLIST" || return 1
 }
 
@@ -206,16 +400,8 @@ restore() {
   return
  fi
  stop_ui
- # Undo the import (only the files this run added), so the next install imports again.
- if (( created_marker )); then rm -f "$IMPORT_MARKER" || ok=0; fi
- if (( ${#imported} )); then rm -f -- "${imported[@]}" || ok=0; fi
- rm -rf "$IMPORT_STAGE" || ok=0
- if (( created_cache_dir )); then rmdir "$NEW_CACHE" 2>/dev/null || true; fi
- if (( link_swapped )); then
-  if [[ -e "${RECOVERY}/previous-link" || -L "${RECOVERY}/previous-link" ]]; then mv -f "${RECOVERY}/previous-link" "$STATUSLINE_LINK" || ok=0
-  else rm -f "$STATUSLINE_LINK" || ok=0
-  fi
- fi
+ # Undo exactly what the cache step recorded (link, imported files, marker), so the next install imports again.
+ cache_step undo || ok=0
  rm -rf "$APP" || ok=0
  if [[ -e "${RECOVERY}/previous.app" ]]; then cp -Rp "${RECOVERY}/previous.app" "$APP" || ok=0; fi
  if [[ -f "${RECOVERY}/previous.plist" ]]; then cp -p "${RECOVERY}/previous.plist" "$PLIST" || ok=0
