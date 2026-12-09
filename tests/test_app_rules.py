@@ -210,9 +210,10 @@ def grok_overview(*, signed_in=True, grok_active=True, expired=False):
         after = fixture.command("grok", only=True)["grok"]
         kept = kept if after["seven_day"]["pct"] == kept and not after["seven_day"]["is_fresh"] else None
         fixture.count["grok"] = 0
+    # Only the signed-in overview checks the rendered strip.
     activity.write_text(json.dumps([
         {"after": 0.01, "providers": ["grok"] if grok_active else []},
-        {"after": 1.2, "snapshot": "overview-at-limit"},
+        *([{"after": 1.2, "snapshot": "overview-at-limit"}] if signed_in and not expired else []),
         {"after": 1.3, "health": True},
         {"after": 1.5, "tap": True},
     ]))
@@ -248,7 +249,7 @@ def grok_overview(*, signed_in=True, grok_active=True, expired=False):
                     if age and after is not None:
                         _, rows = run("health-labels", {"cases": [{"case": tag, "now": health_row["time"], "card": after}]}, tag + "-labels")
                         labels = rows[0]["ages"] if rows else None
-                    check(f"{'active' if grok_active else 'inactive'} expired Grok shows the kept weekly percentage and its strip age label",
+                    check(f"{'active' if grok_active else 'inactive'} expired Grok keeps the weekly percentage in its strip row and its age label",
                           kept is not None and grok_done != [] and all(d.startswith("sign_in_required ") for d in grok_done)
                           and weeks == {float(kept)} and health.startswith("Grok:")
                           and "sign-in expired; showing the last reading" in health
@@ -273,7 +274,7 @@ def grok_overview(*, signed_in=True, grok_active=True, expired=False):
                     check("Grok-only startup reads all windows and a tap settles once",
                           providers == {"claude", "codex", "grok"} and len(feedback) == 1,
                           {"providers": sorted(providers), "feedback": feedback})
-                    check("signed-in Grok shows the served weekly percentage",
+                    check("signed-in Grok strip row has the served weekly percentage",
                           grok_done != [] and all(d.startswith("ok ") for d in grok_done)
                           and weeks == {float(fixture.rows["grok"][1])},
                           {"grok": grok_done})
