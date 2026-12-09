@@ -22,6 +22,9 @@ final class LifecycleLauncher: NSObject, NSApplicationDelegate {
     private var instanceLock: AdvisoryFileLock?
     private var state: LifecycleState
     private var started = false
+    // Set when a commit could not reach state.json; the next reconcile writes again even if
+    // only identities changed, so the UI never stays on a state it was not given.
+    private var unwritten = false
 
     init(session: AuditSessionKey, state: LifecycleState, lock: AdvisoryFileLock) {
         self.session = session
@@ -181,7 +184,7 @@ final class LifecycleLauncher: NSObject, NSApplicationDelegate {
             LifecycleFiles.appendLauncherLog(event: "recovery-budget-reset", generation: state.generation, providers: state.activeProviders, detail: "stable-ui")
         }
 
-        if LifecycleState.needsCommit(before, state) { commit(event: "state-change", detail: reason) }
+        if unwritten || LifecycleState.needsCommit(before, state) { commit(event: "state-change", detail: reason) }
         evaluateLaunch(now: now)
     }
 
@@ -250,9 +253,11 @@ final class LifecycleLauncher: NSObject, NSApplicationDelegate {
         state.updatedAt = Date().timeIntervalSince1970
         do {
             try LifecycleFiles.writeState(state)
+            unwritten = false
             LifecycleNotification.post(LifecycleNotification.stateChanged)
             LifecycleFiles.appendLauncherLog(event: event, generation: state.generation, providers: state.activeProviders, detail: detail)
         } catch {
+            unwritten = true
             LifecycleFiles.appendLauncherLog(event: "state-write-failed", generation: state.generation, providers: state.activeProviders, detail: String(describing: error))
         }
     }
@@ -281,6 +286,7 @@ enum LifecycleRules {
             case "commit": results.append(["name": name, "commits": commit(scenario["changes"] as! [String])])
             case "scan-cache": results.append(["name": name, "scans": scanCache(scenario["scans"] as! [[[String: Any]]])])
             case "log":
+                _ = guarded(LifecycleEnvironment.logRoot.path)
                 let count = scenario["count"] as! Int
                 for index in 0..<count {
                     LifecycleFiles.appendLauncherLog(event: "test-row", generation: index, providers: ["claude"], detail: String(repeating: "x", count: 200))
@@ -359,7 +365,8 @@ enum LifecycleRules {
             var correct = true
             for row in table {
                 let pid = pid_t(row["pid"] as! Int)
-                let found = cache.name(pid: pid, start: UInt64(row["start"] as! Int), lookup: { reads += 1; return names[$0] })
+                let found = cache.name(pid: pid, start: UInt64(row["start"] as! Int), image: row["image"] as? String ?? "",
+                                       lookup: { reads += 1; return names[$0] })
                 correct = correct && found == names[pid]
             }
             cache.prune(keeping: listed)

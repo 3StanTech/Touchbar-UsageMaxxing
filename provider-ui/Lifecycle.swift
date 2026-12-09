@@ -387,39 +387,45 @@ enum LifecycleFiles {
         line.append(0x0A)
         let path = LifecyclePaths.launcherLog.path
         var info = stat()
-        if stat(path, &info) == 0, Int(info.st_size) + line.count > launcherLogLimit {
-            _ = rename(path, path + ".1")
-        }
+        // A log that cannot rotate stops growing: the row is dropped rather than the cap broken.
+        if stat(path, &info) == 0, Int(info.st_size) + line.count > launcherLogLimit,
+           rename(path, path + ".1") != 0 { return }
         var fd = open(path, O_WRONLY | O_APPEND | O_CREAT, S_IRUSR | S_IWUSR)
         if fd < 0, errno == ENOENT, (try? ensureDirectories()) != nil {
             fd = open(path, O_WRONLY | O_APPEND | O_CREAT, S_IRUSR | S_IWUSR)
         }
         guard fd >= 0 else { return }
         defer { _ = close(fd) }
-        line.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
+        // Only the launcher writes this log (it holds the launcher lock), so a row that fails
+        // part-way can be cut back to the last complete line.
+        var opened = stat()
+        guard fstat(fd, &opened) == 0 else { return }
+        let complete = line.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
             var offset = 0
             while offset < raw.count {
                 let written = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
-                if written < 0 { if errno == EINTR { continue }; return }
+                if written < 0 { if errno == EINTR { continue }; return false }
                 offset += written
             }
+            return true
         }
+        if !complete { _ = ftruncate(fd, opened.st_size) }
     }
 }
 
-/// argv[0] names by process, keyed by (pid, start time): a process's launch name never changes,
-/// so each process costs one argument read for its whole life. A reused pid has a new start
-/// time and misses.
+/// argv[0] names by process, keyed by (pid, start time, executable name), so each process image
+/// costs one argument read. A reused pid has a new start time; an exec keeps the pid and start
+/// time but changes the executable name (pbi_comm), so both miss. A failed read is not kept.
 struct LaunchNameCache {
-    private var entries: [pid_t: (start: UInt64, name: String?)] = [:]
+    private var entries: [pid_t: (start: UInt64, image: String, name: String)] = [:]
 
     var count: Int { entries.count }
 
-    mutating func name(pid: pid_t, start: UInt64, lookup: (pid_t) -> String?) -> String? {
-        if let entry = entries[pid], entry.start == start { return entry.name }
-        let name = lookup(pid)
-        entries[pid] = (start, name)
+    mutating func name(pid: pid_t, start: UInt64, image: String, lookup: (pid_t) -> String?) -> String? {
+        if let entry = entries[pid], entry.start == start, entry.image == image { return entry.name }
+        guard let name = lookup(pid) else { entries[pid] = nil; return nil }
+        entries[pid] = (start, image, name)
         return name
     }
 
@@ -463,7 +469,7 @@ final class ProcessScanner {
             // Another user's process can never become an identity, so it costs no argument read.
             guard let info = ProcessIdentity.bsdInfo(pid), info.pbi_uid == user else { continue }
             let start = UInt64(info.pbi_start_tvsec) * 1_000_000 + UInt64(info.pbi_start_tvusec)
-            guard let name = names.name(pid: pid, start: start, lookup: Self.launchName), cliNames.contains(name),
+            guard let name = names.name(pid: pid, start: start, image: Self.executableName(info), lookup: Self.launchName), cliNames.contains(name),
                   !Self.descends(pid, fromAnyOf: desktopPIDs),
                   let identity = ProcessIdentity.read(pid: pid, provider: name, bundleIdentifier: nil, known: info) else { continue }
             identities[pid] = identity
@@ -483,6 +489,12 @@ final class ProcessScanner {
             current = parent
         }
         return false
+    }
+
+    static func executableName(_ info: proc_bsdinfo) -> String {
+        withUnsafeBytes(of: info.pbi_comm) { raw in
+            String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
+        }
     }
 
     // Lowercased basename of argv[0] from KERN_PROCARGS2 (argc, exec path, padding, argv...).

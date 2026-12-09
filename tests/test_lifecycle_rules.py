@@ -62,10 +62,16 @@ scenarios = [
     {'name': 'commit rule', 'kind': 'commit', 'changes': ['identities', 'providers', 'quit', 'launch-request', 'recovery', 'session']},
 ]
 
-# argv cache: a stable table of 500 processes over 10 scans, then one pid reused and one gone.
-table = [{'pid': 1000 + i, 'start': 5_000_000 + i, 'name': ['claude', 'codex', 'grok', 'zsh', None][i % 5]} for i in range(500)]
-reused = [dict(row, start=row['start'] + 99, name='node') if row['pid'] == 1001 else row for row in table if row['pid'] != 1002]
-scenarios.append({'name': 'argv cache', 'kind': 'scan-cache', 'scans': [table] * 10 + [reused, reused]})
+# argv cache: a stable table of 500 processes over 10 scans; then one pid reused, one gone and
+# one exec'd in place (same pid and start time, new executable); unreadable argv is retried.
+NAMES = ['claude', 'codex', 'grok', 'zsh', 'node']
+table = [{'pid': 1000 + i, 'start': 5_000_000 + i, 'image': NAMES[i % 5], 'name': NAMES[i % 5]} for i in range(500)]
+changed = {1001: {'start': 5_000_000 + 1 + 99, 'image': 'node', 'name': 'node'},   # pid reused
+           1003: {'image': 'claude', 'name': 'claude'}}                             # zsh exec'd claude
+after = [dict(row, **changed.get(row['pid'], {})) for row in table if row['pid'] != 1002]
+newcomer = {'pid': 2000, 'start': 6_000_000, 'image': 'claude', 'name': 'claude'}
+unreadable = after + [dict(newcomer, name=None)]                                    # its argv read fails once
+scenarios.append({'name': 'argv cache', 'kind': 'scan-cache', 'scans': [table] * 10 + [after, after, unreadable, after + [newcomer]]})
 
 r, out = run(scenarios, 'rules')
 check('lifecycle rules run', r.returncode == 0, r.stderr or r.returncode)
@@ -100,8 +106,10 @@ check('identity-only churn is not committed; provider set, Quit, launch, recover
 scans = out.get('argv cache', {}).get('scans', [])
 check('argv is read once per process: 500 reads, then none for 9 scans',
       [s['reads'] for s in scans[:10]] == [500] + [0] * 9 and all(s['namesMatch'] for s in scans), scans[:10])
-check('a reused pid with a new start time is read again; a vanished pid is dropped',
-      len(scans) == 12 and scans[10]['reads'] == 1 and scans[10]['cached'] == 499 and scans[11]['reads'] == 0 and scans[10]['namesMatch'], scans[10:])
+check('a reused pid and an exec in place are read again; a vanished pid is dropped',
+      len(scans) == 14 and scans[10]['reads'] == 2 and scans[10]['cached'] == 499 and scans[11]['reads'] == 0, scans[10:12])
+check('a failed argv read is not cached: it is retried until it succeeds',
+      len(scans) == 14 and scans[12]['reads'] == 1 and scans[12]['cached'] == 499 and scans[13]['reads'] == 1 and scans[13]['cached'] == 500, scans[12:])
 
 # Launcher log: append and rotate above the size limit, keeping one older file.
 state_root = OUT / 'log-state'
@@ -112,7 +120,8 @@ valid = all(json.loads(line)['event'] == 'test-row' for rows in lines.values() f
 generations = [json.loads(line)['generation'] for name in ('launcher.jsonl.1', 'launcher.jsonl') for line in lines.get(name, [])]
 check('launcher log rotates at its size limit, keeps one older file, every line valid JSON, newest rows kept in order',
       r.returncode == 0 and [f.name for f in logs] == ['launcher.jsonl', 'launcher.jsonl.1'] and valid
-      and all(f.stat().st_size <= 4096 for f in logs) and generations == sorted(generations) and generations[-1] == 59,
+      and all(lines[f.name] and f.stat().st_size <= 4096 for f in logs)
+      and generations == list(range(60 - len(generations), 60)),
       r.stderr or {k: len(v) for k, v in lines.items()})
 
 (OUT / 'lifecycle-rules-results.json').write_text(json.dumps({'checks': results}, indent=2))
