@@ -171,9 +171,15 @@ labels = [
     ('budget_timeout', 'usage read timed out'), ('app_timeout', 'usage read timed out'),
     ('network_error', 'connection failed'), ('usage_unavailable', 'usage unavailable')]] + [
     ('Grok sign-in expired, last reading kept',
-     {'name': 'Grok', 'seven_day': meter(30, 700, False), 'fetched_at': now - 700, 'poll_interval_seconds': 60,
-      'next_refresh_at': now + 120, 'error': 'sign_in_required', 'sign_in_configured': True, 'diagnostics': {}},
+     {'name': 'Grok', 'seven_day': dict(meter(30, 700, False), resets_at=now + 86400), 'fetched_at': now - 700,
+      'poll_interval_seconds': 60, 'next_refresh_at': now + 120, 'error': 'sign_in_required',
+      'sign_in_configured': True, 'diagnostics': {}},
      [None, '↻\u202f11m'], 'sign-in expired; showing the last reading'),
+    ('Grok sign-in expired, kept week already reset',
+     {'name': 'Grok', 'seven_day': dict(meter(30, 700, False), resets_at=now - 60), 'fetched_at': now - 700,
+      'poll_interval_seconds': 60, 'next_refresh_at': now + 120, 'error': 'sign_in_required',
+      'sign_in_configured': True, 'diagnostics': {}},
+     [None, '↻\u202f11m'], 'usage reader credential unavailable'),
     ('network error, no cached reading', dict(card('network_error'), five_hour={}, seven_day={}), [None, None], 'connection failed')]
 r, rows = run('health-labels', {'cases': [{'case': n, 'now': now, 'card': c} for n, c, _, _ in labels]}, 'health-labels')
 check('health labels: one result per case, in order', rows is not None and [row['case'] for row in rows] == [n for n, _, _, _ in labels], r.stderr or rows)
@@ -199,7 +205,10 @@ def grok_overview(*, signed_in=True, grok_active=True, expired=False):
         auth = fixture.grok_auth_file()
         auth.write_text(json.dumps({"sign-in": {"key": "synthetic-expiring", "expires_at": iso(time.time() + 3600)}}))
         kept = fixture.command("grok")["grok"]["seven_day"]["pct"]
+        fixture.advance("grok", age=700)
         auth.write_text(json.dumps({"sign-in": {"key": "synthetic-expiring", "expires_at": iso(time.time() - 60)}}))
+        after = fixture.command("grok", only=True)["grok"]
+        kept = kept if after["seven_day"]["pct"] == kept and not after["seven_day"]["is_fresh"] else None
         fixture.count["grok"] = 0
     activity.write_text(json.dumps([
         {"after": 0.01, "providers": ["grok"] if grok_active else []},
@@ -230,10 +239,11 @@ def grok_overview(*, signed_in=True, grok_active=True, expired=False):
                           len(feedback) == 1 and "grok=sign_in_required" in feedback[0]
                           and fixture.count["grok"] == 0, feedback)
                 elif expired:
-                    check("inactive expired Grok keeps its last reading with an age and taps stay fresh",
+                    age = re.search(r"weekly (\d+)s old", health)
+                    check("inactive expired Grok keeps its last reading with its age and taps stay fresh",
                           kept is not None and feedback == ["fresh"] and fixture.count["grok"] == 0
                           and health.startswith("Grok:") and "sign-in expired; showing the last reading" in health
-                          and re.search(r"weekly \d+s old", health) is not None,
+                          and age is not None and 700 <= int(age.group(1)) < 760,
                           {"feedback": feedback, "health": health, "kept": kept})
                 elif signed_in:
                     check("native 621-point overview renders and Grok menu reports its reset",

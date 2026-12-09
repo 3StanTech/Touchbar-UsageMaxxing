@@ -57,9 +57,10 @@ def contracts():
   # Proof the native update landed while the reader (2.5 s request timeout) was still waiting.
   assert during<2.0,during;x=f.command('claude',only=True)['week']
   assert x['five_hour']['pct']==90 and not x['five_hour']['is_fresh'] and x['seven_day']['is_fresh'];passed('native/API race keeps preferred five-hour report and useful weekly API result')
-  f.reset();f.cfg['cache_dir']=str(Path.home()/'Library/Application Support/UsageTouchBar/cache');f.config.write_text(json.dumps(f.cfg))
-  try:f.command();raise AssertionError('live cache accepted')
-  except AssertionError as e:assert 'isolated' in str(e)
+  f.reset();home=f.root/'live-home';f.cfg['cache_dir']=str(home/'Library/Application Support/UsageTouchBar/cache');f.config.write_text(json.dumps(f.cfg))
+  p=subprocess.run(f.args('all','automatic'),input='{}',capture_output=True,text=True,timeout=30,env=os.environ|{'HOME':str(home)})
+  assert p.returncode and 'Test cache must be isolated and absolute' in p.stderr,p.stderr
+  assert not (home/'Library').exists()
   passed('test refuses live cache')
   f.cfg['cache_dir']=str(f.cache);f.cfg['claude_url']='https://api.anthropic.com/api/oauth/usage';f.config.write_text(json.dumps(f.cfg))
   try:f.command();raise AssertionError('real endpoint accepted')
@@ -346,6 +347,7 @@ def check_grok_auth_expiry(f, tui_args, tui_input):
     snapshot.write_text(json.dumps({**ended, "period_end": iso(time.time() - 60)}))
     previous = f.command("grok")["grok"]
     assert previous["error"] == "sign_in_required" and previous["seven_day"]["pct"] is None
+    assert previous["seven_day"]["fetched_at"] is None and previous["sign_in_changed"] is True
     assert not previous["request"]["attempted"] and f.count["grok"] == 2
     snapshot.write_bytes(saved)
     passed("an expired sign-in does not keep a reading from a previous week")

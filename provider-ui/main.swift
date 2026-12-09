@@ -196,6 +196,7 @@ private func healthDescription(_ provider: Provider, now: TimeInterval) -> Strin
     case "sign_in_required":
         // Only Grok reports whether a sign-in is configured; an expired one keeps its last reading.
         state = provider.weeklyOnly && provider.signInConfigured && provider.week.pct != nil
+            && (provider.week.resetsAt.map { $0 > now } ?? false)
             ? "sign-in expired; showing the last reading" : "usage reader credential unavailable"
     case "sign_in_expired":
         state = provider.lastHTTPStatus == 401 ? "usage endpoint rejected the reader credential" : "usage reader credential expired"

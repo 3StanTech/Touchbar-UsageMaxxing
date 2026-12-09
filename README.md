@@ -12,7 +12,7 @@ Earlier two-provider layout:
 - **Weekly window:** a pill with a white **pace tick** marking how much of the week has passed. Fill past the tick means you are spending faster than the week. The Grok reset time appears in the Usage menu.
 - **Colors** come from the reader: green under 50%, yellow 50–79%, red 80% and over. Fresh Claude and Codex readings at 100% with a known reset show `Limit` and the reset time. Grok keeps its weekly percentage and meter.
 - **Freshness:** each stale meter keeps its last percentage, dims, and shows its own age, such as `↻ 12m`. The Usage menu explains missing or expired windows, reader credential failures, and retry timing.
-- **Tap the strip** to refresh or join a reading already in progress. The feedback line finishes green when all required readings are fresh and amber when one is still stale or deferred. An unsigned Grok CLI that is closed does not affect feedback. The Control Strip button (a two-bar glyph of Claude and Codex weekly windows) brings the strip back.
+- **Tap the strip** to refresh or join a reading already in progress. The feedback line finishes green when all required readings are fresh and amber when one is still stale or deferred. A Grok CLI that is closed does not affect feedback while its sign-in is missing or expired. The Control Strip button (a two-bar glyph of Claude and Codex weekly windows) brings the strip back.
 - **Claude and Codex notifications** (optional): a banner at 90% of the 5-hour window or 98% of the weekly window, and a "monitoring delayed" banner when a provider near its limit has gone three minutes without fresh data. Limit warnings require a fresh reading tied to the current account and reset window. App logs record acquisition, scheduling, and any delivery time reported by macOS.
 
 The strip appears automatically while a Claude or Codex desktop app, or a Claude, Codex or Grok CLI, is running and steps aside when they close. With nothing running the app stays in the menu bar but stops reading usage until work starts again (Show and Refresh still work), then reads all providers. After a native Touch Bar popup (brightness, volume) the strip does not come back by itself; tap the Control Strip button or choose Show in the menu.
@@ -78,7 +78,7 @@ The same reader works as a statusline for Claude Code (and the Grok CLI). Claude
 ./build-provider.sh --output "$PWD/build/UsageTouchBar.app"
 ```
 
-The output path must be absolute and end in `.app`. The build records the reader's absolute path in the bundle (`--reader PATH` to use another copy), compiles `provider-ui/` and the nested launcher from `launcher/`, ad-hoc signs the launcher and then the bundle and verifies the signature.
+The output path must be absolute and end in `.app`. The build copies `statusline/statusline.sh` into the bundle's `Contents/Resources` (only verification builds take `--test --reader PATH`), compiles `provider-ui/` and the nested launcher from `launcher/`, ad-hoc signs the launcher and then the bundle and verifies the signature.
 
 ## Tests
 
