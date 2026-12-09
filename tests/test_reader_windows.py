@@ -304,7 +304,9 @@ def claude_cli_only(f):
     security.write_text('#!/bin/sh\nexit 1\n')
     security.chmod(0o700)
     reader = f.root / 'cli-only-reader' / 'statusline.sh'
-    cache = reader.parent / 'cache'
+    reader.parent.mkdir()
+    # Outside test mode the reader keeps its cache under HOME's Application Support.
+    cache = home / 'Library/Application Support/UsageTouchBar/cache'
     cache.mkdir(parents=True)
     shutil.copyfile(SCRIPT, reader)
     name = 'statusline-claude-weekly.json'

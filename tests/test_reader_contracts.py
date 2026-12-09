@@ -57,7 +57,7 @@ def contracts():
   # Proof the native update landed while the reader (2.5 s request timeout) was still waiting.
   assert during<2.0,during;x=f.command('claude',only=True)['week']
   assert x['five_hour']['pct']==90 and not x['five_hour']['is_fresh'] and x['seven_day']['is_fresh'];passed('native/API race keeps preferred five-hour report and useful weekly API result')
-  f.reset();f.cfg['cache_dir']=str(script.parent/'cache');f.config.write_text(json.dumps(f.cfg))
+  f.reset();f.cfg['cache_dir']=str(Path.home()/'Library/Application Support/UsageTouchBar/cache');f.config.write_text(json.dumps(f.cfg))
   try:f.command();raise AssertionError('live cache accepted')
   except AssertionError as e:assert 'isolated' in str(e)
   passed('test refuses live cache')
@@ -328,14 +328,27 @@ def check_grok_auth_expiry(f, tui_args, tui_input):
     assert "1.0%" in grok_tui(tui_args, tui_input)
     meta = f.cache / "statusline-weekly.json.refresh.json"
     cooldown = meta.read_bytes()
+    snapshot = f.cache / "statusline-weekly.json"
+    kept = json.loads(snapshot.read_text())["percent"]
+    assert kept is not None
     for reason in ("automatic", "manual", "wake"):
         strict = f.command("grok", reason)["grok"]
-        assert strict["error"] == "sign_in_required" and strict["seven_day"]["pct"] is None
+        assert strict["error"] == "sign_in_required" and strict["sign_in_configured"] is True
+        assert strict["seven_day"]["pct"] == kept and not strict["seven_day"]["is_fresh"]
         assert not strict["request"]["attempted"]
         assert "1.0%" in grok_tui(tui_args, tui_input, reason)
         assert meta.read_bytes() == cooldown and f.count["grok"] == 2
     assert [row["auth"] for row in f.requests] == ["Bearer synthetic-grace"] * 2
-    passed("the same expired auth-file token shares the terminal 401 cooldown through strict app reads")
+    passed("the same expired auth-file token keeps its same-week reading (not fresh) and shares the terminal 401 cooldown")
+
+    ended = json.loads(snapshot.read_text())
+    saved = snapshot.read_bytes()
+    snapshot.write_text(json.dumps({**ended, "period_end": iso(time.time() - 60)}))
+    previous = f.command("grok")["grok"]
+    assert previous["error"] == "sign_in_required" and previous["seven_day"]["pct"] is None
+    assert not previous["request"]["attempted"] and f.count["grok"] == 2
+    snapshot.write_bytes(saved)
+    passed("an expired sign-in does not keep a reading from a previous week")
 
     sign_in("synthetic-replacement", 3600)
     f.sequence["grok"] = [{"status": 429, "retry": 240}]

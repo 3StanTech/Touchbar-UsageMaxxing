@@ -9,7 +9,7 @@ import argparse, json, os, plistlib, re, subprocess, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixture_usage import Fixture, guard  # noqa: E402
+from fixture_usage import Fixture, guard, iso  # noqa: E402
 
 p = argparse.ArgumentParser(); p.add_argument('--app', required=True); p.add_argument('--out', required=True); a = p.parse_args()
 APP, OUT = guard(a.app), guard(a.out)
@@ -170,6 +170,10 @@ labels = [
     ('partial_response', 'usage response incomplete or invalid'), ('operation_timeout', 'usage read timed out'),
     ('budget_timeout', 'usage read timed out'), ('app_timeout', 'usage read timed out'),
     ('network_error', 'connection failed'), ('usage_unavailable', 'usage unavailable')]] + [
+    ('Grok sign-in expired, last reading kept',
+     {'name': 'Grok', 'seven_day': meter(30, 700, False), 'fetched_at': now - 700, 'poll_interval_seconds': 60,
+      'next_refresh_at': now + 120, 'error': 'sign_in_required', 'sign_in_configured': True, 'diagnostics': {}},
+     [None, '↻\u202f11m'], 'sign-in expired; showing the last reading'),
     ('network error, no cached reading', dict(card('network_error'), five_hour={}, seven_day={}), [None, None], 'connection failed')]
 r, rows = run('health-labels', {'cases': [{'case': n, 'now': now, 'card': c} for n, c, _, _ in labels]}, 'health-labels')
 check('health labels: one result per case, in order', rows is not None and [row['case'] for row in rows] == [n for n, _, _, _ in labels], r.stderr or rows)
@@ -178,8 +182,9 @@ for (name, _, ages, text), row in zip(labels, rows or [{}] * len(labels)):
 check('provider fallback when both windows are unavailable', rows is not None and rows[-1]['empty'] == '↻', rows[-1] if rows else None)
 
 
-def grok_overview(*, signed_in=True, grok_active=True):
-    tag = "grok-overview" if signed_in else f"grok-unsigned-{'active' if grok_active else 'idle'}"
+def grok_overview(*, signed_in=True, grok_active=True, expired=False):
+    tag = ("grok-overview" if signed_in else "grok-unsigned") if not expired else "grok-expired"
+    tag += "" if signed_in and not expired else f"-{'active' if grok_active else 'idle'}"
     fixture = Fixture(guard(APP.parent / "reader/statusline.sh"), OUT, tag)
     state = fixture.root / "state"
     state.mkdir()
@@ -187,6 +192,15 @@ def grok_overview(*, signed_in=True, grok_active=True):
     if not signed_in:
         fixture.cfg.pop("grok_token")
         fixture.config.write_text(json.dumps(fixture.cfg))
+    kept = None
+    if expired:
+        # A reading taken while the sign-in was valid, then the same sign-in expires.
+        fixture.cfg.pop("grok_token")
+        auth = fixture.grok_auth_file()
+        auth.write_text(json.dumps({"sign-in": {"key": "synthetic-expiring", "expires_at": iso(time.time() + 3600)}}))
+        kept = fixture.command("grok")["grok"]["seven_day"]["pct"]
+        auth.write_text(json.dumps({"sign-in": {"key": "synthetic-expiring", "expires_at": iso(time.time() - 60)}}))
+        fixture.count["grok"] = 0
     activity.write_text(json.dumps([
         {"after": 0.01, "providers": ["grok"] if grok_active else []},
         {"after": 1.2, "snapshot": "overview-at-limit"},
@@ -211,7 +225,17 @@ def grok_overview(*, signed_in=True, grok_active=True):
                 health = next((row["detail"].split(" | ")[-1] for row in events if row["event"] == "health"), "")
                 providers = {row["provider"] for row in events if row["event"] == "refresh-complete"}
                 feedback = [row["detail"] for row in events if row["event"] == "tap-feedback"]
-                if signed_in:
+                if expired and grok_active:
+                    check("active expired Grok settles amber without a Grok request",
+                          len(feedback) == 1 and "grok=sign_in_required" in feedback[0]
+                          and fixture.count["grok"] == 0, feedback)
+                elif expired:
+                    check("inactive expired Grok keeps its last reading with an age and taps stay fresh",
+                          kept is not None and feedback == ["fresh"] and fixture.count["grok"] == 0
+                          and health.startswith("Grok:") and "sign-in expired; showing the last reading" in health
+                          and re.search(r"weekly \d+s old", health) is not None,
+                          {"feedback": feedback, "health": health, "kept": kept})
+                elif signed_in:
                     check("native 621-point overview renders and Grok menu reports its reset",
                           (state / "overview-at-limit.png").is_file() and health.startswith("Grok:")
                           and "resets " in health and "5-hour" not in health
@@ -237,6 +261,16 @@ def grok_overview(*, signed_in=True, grok_active=True):
 grok_overview()
 grok_overview(signed_in=False)
 grok_overview(signed_in=False, grok_active=False)
+grok_overview(expired=True)
+grok_overview(expired=True, grok_active=False)
+
+# The app ships its own reader: the bundled copy equals the repository reader and no path is recorded.
+bundled = APP / 'Contents/Resources/statusline.sh'
+source = Path(__file__).resolve().parent.parent / 'statusline/statusline.sh'
+info = plistlib.loads((APP / 'Contents/Info.plist').read_bytes())
+check('bundle carries the reader in Resources, executable and identical to the source',
+      bundled.is_file() and os.access(bundled, os.X_OK) and bundled.read_bytes() == source.read_bytes(), str(bundled))
+check('Info.plist records no reader path', 'UsageReaderPath' not in info, sorted(info))
 (OUT / 'app-rules-results.json').write_text(json.dumps({'checks': results}, indent=2))
 failed = [x for x in results if x['result'] != 'pass']
 print(f'app rules: {len(results) - len(failed)}/{len(results)} passed')

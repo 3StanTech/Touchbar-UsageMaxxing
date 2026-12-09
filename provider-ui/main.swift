@@ -24,10 +24,13 @@ private enum Runtime {
         return guarded(row["cache_dir"] as! String)
     }()
     #else
-    // build-provider.sh records the reader's absolute path; the reader keeps its cache beside itself.
-    static let script = Bundle.main.object(forInfoDictionaryKey: "UsageReaderPath") as? String ?? ""
+    // The reader ships inside the app (build-provider.sh copies it into Resources); its cache lives in Application Support.
+    static let script: String = {
+        guard let path = Bundle.main.path(forResource: "statusline", ofType: "sh") else { fatalError("Bundled usage reader missing") }
+        return path
+    }()
     static let state = NSHomeDirectory() + "/Library/Application Support/UsageTouchBar"
-    static let cache = (script as NSString).deletingLastPathComponent + "/cache"
+    static let cache = state + "/cache"
     #endif
     static let desktopHistory: URL? = {
         #if PROVIDER_TEST
@@ -190,7 +193,10 @@ private func healthDescription(_ provider: Provider, now: TimeInterval) -> Strin
     let currentFailure = provider.currentFailure ?? provider.fetchError ?? provider.error
     let state: String
     switch currentFailure {
-    case "sign_in_required": state = "usage reader credential unavailable"
+    case "sign_in_required":
+        // Only Grok reports whether a sign-in is configured; an expired one keeps its last reading.
+        state = provider.weeklyOnly && provider.signInConfigured && provider.week.pct != nil
+            ? "sign-in expired; showing the last reading" : "usage reader credential unavailable"
     case "sign_in_expired":
         state = provider.lastHTTPStatus == 401 ? "usage endpoint rejected the reader credential" : "usage reader credential expired"
     case "access_denied": state = "usage access denied"
@@ -1031,8 +1037,8 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     private func resolveTaps(_ provider: String, row: Provider?, fromCache: Bool = false) {
         for sequence in taps.keys.sorted() {
             guard var requirement = taps[sequence]?.requirements[provider] else { continue }
-            if provider == "grok", row?.error == "sign_in_required",
-               row?.signInConfigured == false, !activeProviders.contains("grok") {
+            // Grok without a usable sign-in never holds a tap amber while no Grok CLI runs.
+            if provider == "grok", row?.error == "sign_in_required", !activeProviders.contains("grok") {
                 settleTap(sequence, provider, stale: nil)
                 continue
             }

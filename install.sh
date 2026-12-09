@@ -9,8 +9,11 @@ LAUNCHER="${APP}/Contents/Library/LoginItems/UsageTouchBarLauncher.app/Contents/
 PLIST="${HOME}/Library/LaunchAgents/${LABEL}.plist"
 DOMAIN="gui/$(id -u)"
 UI_RECORD="${HOME}/Library/Application Support/UsageTouchBar/ui-instance.json"
-# A space-free path terminal status lines can call (Claude Code, Grok CLI); it follows this folder.
+# A space-free path terminal status lines can call (Claude Code, Grok CLI); it points at the reader inside the app.
 STATUSLINE_LINK="${HOME}/.local/bin/usage-touchbar-statusline"
+BUNDLED_READER="${APP}/Contents/Resources/statusline.sh"
+# The reader's cache, shared by the app and terminal status lines.
+NEW_CACHE="${HOME}/Library/Application Support/UsageTouchBar/cache"
 
 # Empty output, not a failure, when the agent is not loaded (pipefail would otherwise end the script).
 loaded_program() { launchctl print "${DOMAIN}/${LABEL}" 2>/dev/null | awk -F' = ' '/^\tprogram = /{print $2; exit}' || true; }
@@ -57,7 +60,10 @@ if [[ "${1:-}" == --uninstall ]]; then
  stop_ui
  rm -f "$PLIST"
  rm -rf "$APP"
- [[ "$(readlink "$STATUSLINE_LINK" 2>/dev/null)" == "${ROOT}/statusline/statusline.sh" ]] && rm -f "$STATUSLINE_LINK"
+ # Also the link older installs made into the checkout.
+ case "$(readlink "$STATUSLINE_LINK" 2>/dev/null || true)" in
+  "$BUNDLED_READER"|"${ROOT}/statusline/statusline.sh") rm -f "$STATUSLINE_LINK";;
+ esac
  print 'Removed UsageTouchBar.'
  exit 0
 fi
@@ -77,8 +83,8 @@ NEW_APP="${STAGE}/UsageTouchBar.app"
 [[ -x "${NEW_APP}/Contents/MacOS/UsageTouchBar" && -x "${NEW_APP}/${LAUNCHER#${APP}/}" ]] \
  || { print -u2 'The new build is missing the app or its launcher; nothing was changed.'; exit 1; }
 codesign --verify --deep --strict "$NEW_APP" || { print -u2 'The new build is not validly signed; nothing was changed.'; exit 1; }
-[[ "$(plutil -extract UsageReaderPath raw "${NEW_APP}/Contents/Info.plist")" == "${ROOT}/statusline/statusline.sh" ]] \
- || { print -u2 'The new build points at the wrong reader; nothing was changed.'; exit 1; }
+[[ -x "${NEW_APP}/Contents/Resources/statusline.sh" ]] && cmp -s "${ROOT}/statusline/statusline.sh" "${NEW_APP}/Contents/Resources/statusline.sh" \
+ || { print -u2 'The new build does not carry this folder'"'"'s reader; nothing was changed.'; exit 1; }
 cat > "${STAGE}/agent.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -113,12 +119,28 @@ if [[ -e "$APP" ]]; then cp -Rp "$APP" "${RECOVERY}/previous.app"; fi
 if [[ -f "$PLIST" ]]; then cp -p "$PLIST" "${RECOVERY}/previous.plist"; fi
 # Restarts a loaded agent that had no plist, with the program it was running (UI or launcher).
 sed "s|<string>${LAUNCHER}</string>|<string>${previous_program:-$LAUNCHER}</string>|" "${STAGE}/agent.plist" > "${RECOVERY}/restart.plist"
+# Older installs read through a checkout's reader and kept the cache beside it. Its throttle
+# state and request logs are copied once, only while the new cache does not exist yet; the
+# old folder is never changed.
+OLD_CACHE=''
+if [[ -f "${APP}/Contents/Info.plist" ]]; then
+ OLD_READER="$(plutil -extract UsageReaderPath raw "${APP}/Contents/Info.plist" 2>/dev/null || true)"
+ [[ -z "$OLD_READER" ]] || OLD_CACHE="${OLD_READER:h}/cache"
+fi
+created_cache=0
 
 previous_pid=''
 swap() {
  previous_pid="$(loaded_pid)"
  if (( was_loaded )); then stop_agent || return 1; fi
  stop_ui
+ # Copied after the app has stopped, so its reader is not writing the old cache meanwhile.
+ if [[ ! -e "$NEW_CACHE" && -n "$OLD_CACHE" && -d "$OLD_CACHE" ]]; then
+  mkdir -p "${NEW_CACHE:h}" || return 1
+  created_cache=1
+  cp -Rp "$OLD_CACHE" "${NEW_CACHE}.copying.$$" || return 1
+  mv "${NEW_CACHE}.copying.$$" "$NEW_CACHE" || return 1
+ fi
  rm -rf "$APP" || return 1
  mv "$NEW_APP" "$APP" || return 1
  cp "${STAGE}/agent.plist" "$PLIST" || return 1
@@ -134,6 +156,8 @@ restore() {
   return
  fi
  stop_ui
+ # A cache this run copied is removed, so the next install copies it again.
+ if (( created_cache )); then rm -rf "$NEW_CACHE" "${NEW_CACHE}.copying.$$" || ok=0; fi
  rm -rf "$APP" || ok=0
  if [[ -e "${RECOVERY}/previous.app" ]]; then cp -Rp "${RECOVERY}/previous.app" "$APP" || ok=0; fi
  if [[ -f "${RECOVERY}/previous.plist" ]]; then cp -p "${RECOVERY}/previous.plist" "$PLIST" || ok=0
@@ -157,7 +181,7 @@ if ! swap; then
 fi
 rm -rf "$RECOVERY"
 mkdir -p "${STATUSLINE_LINK:h}"
-ln -sfn "${ROOT}/statusline/statusline.sh" "$STATUSLINE_LINK"
+ln -sfn "$BUNDLED_READER" "$STATUSLINE_LINK"
 print "Installed ${APP}. Its launcher starts at login and opens the Touch Bar strip when Claude, Codex or Grok work starts; Quit keeps it closed until new work or a manual open."
-print "It reads usage through ${ROOT}/statusline/statusline.sh, so keep this folder where it is (or run ./install.sh again after moving it)."
+print "The usage reader ships inside the app, and its cache is in ${NEW_CACHE}; this folder can move or go away (run ./install.sh again to update)."
 print "Terminal status lines can call ${STATUSLINE_LINK}."
