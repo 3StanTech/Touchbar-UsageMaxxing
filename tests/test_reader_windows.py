@@ -393,6 +393,84 @@ def claude_account_continuity():
         f.close()
 
 
+def claude_desktop_stamp_and_deferral():
+    """Cache-only reads observe Desktop only after its files change, keep the account
+    binding when they skip, and a fresh account-matched Desktop sample with a known
+    reset delays the next automatic Claude poll."""
+    f = Fixture(SCRIPT, OUT, 'desktop-stamp-fixture')
+    reads_file = f.root / 'os-reads.json'
+    stamp_file = f.cache / 'statusline-claude-desktop-stamp.json'
+    try:
+        f.reset()
+        f.enable_desktop()
+        f.cfg['os_reads_file'] = str(reads_file)
+        f.config.write_text(json.dumps(f.cfg))
+
+        def read(*args, **kwargs):
+            reads_file.unlink(missing_ok=True)
+            row = f.command(*args, **kwargs)['week']
+            return row, json.loads(reads_file.read_text())['desktop_observe']
+
+        baseline = f.command('claude')['week']
+        account = baseline['five_hour']['warning_account']
+        assert account and stamp_file.exists()
+        row, observed = read('claude', only=True)
+        assert observed == 0 and row['five_hour']['warning_account'] == account
+        assert row['seven_day']['warning_account'] == account
+        passed('Desktop stamp: unchanged files skip observation and keep the warning account')
+
+        before = json.loads(stamp_file.read_text())
+        f.desktop_samples([f.desktop_sample(fh=71, sd=52)])
+        row, observed = read('claude', only=True)
+        after = json.loads(stamp_file.read_text())
+        assert observed == 1 and row['five_hour']['pct'] == 71 and row['five_hour']['warning_account'] == account
+        assert after['stamp']['history'] != before['stamp']['history'] and after['active_account'] == account
+        row, observed = read('claude', only=True)
+        assert observed == 0 and row['five_hour']['pct'] == 71
+        passed('Desktop stamp: a history change is observed once and the stamp moves with it')
+
+        f.cfg.pop('claude_desktop_account')
+        f.config.write_text(json.dumps(f.cfg))
+        row, observed = read('claude', only=True)
+        # Without Desktop's account the Desktop readings lose their association.
+        assert observed == 1 and row['five_hour']['pct'] is None and row['five_hour']['warning_account'] is None
+        assert row['seven_day']['pct'] is None
+        passed('Desktop stamp: an identity change re-observes and drops the Desktop association')
+
+        path = f.cache / 'statusline-claude-weekly.json'
+
+        def desktop_round(sample_age, *, drop_reset=False):
+            f.reset()
+            f.enable_desktop()
+            f.command('claude')
+            f.advance('claude', age=sample_age + 60)
+            if drop_reset:
+                data = json.loads(path.read_text())
+                for key in ('five_hour_end', 'period_end'):
+                    data.pop(key)
+                path.write_text(json.dumps(data))
+            sample = f.desktop_sample(stamp=time.time() - sample_age, fh=30, sd=40)
+            f.desktop_samples([sample])
+            return f.command('claude')['week'], sample['t'] / 1000
+
+        row, sample_at = desktop_round(1)
+        assert not row['request']['attempted'] and f.count['claude'] == 1, row['request']
+        assert row['five_hour']['freshness_basis'] == 'desktop_acquisition' and row['five_hour']['resets_at']
+        assert abs(row['request']['deferred_until'] - (sample_at + row['poll_interval_seconds'])) < 0.01, row['request']
+        assert abs(row['next_refresh_at'] - (sample_at + row['poll_interval_seconds'])) < 1
+        passed('Desktop deferral: a fresh account-matched sample with a known reset delays the poll to sample + interval')
+
+        row, _ = desktop_round(61)
+        assert row['request']['attempted'] and f.count['claude'] == 2
+        passed('Desktop deferral: a 61 s old sample does not delay the poll')
+
+        row, _ = desktop_round(1, drop_reset=True)
+        assert row['request']['attempted'] and f.count['claude'] == 2
+        passed('Desktop deferral: a sample without a known reset does not delay the poll')
+    finally:
+        f.close()
+
+
 def claude_desktop_process_layout():
     reader = runpy.run_path(str(SCRIPT))
     uid = os.getuid()
@@ -430,6 +508,7 @@ if __name__ == '__main__':
     try:
         windows()
         claude_account_continuity()
+        claude_desktop_stamp_and_deferral()
         claude_desktop_process_layout()
     except AssertionError as exc:
         print('FAIL:', repr(exc)[:2000]); sys.exit(1)

@@ -17,7 +17,6 @@ import shutil
 import argparse
 import ipaddress
 import fcntl
-import hashlib
 import os
 import re
 import subprocess
@@ -88,6 +87,12 @@ SELECTED_PROVIDER = "all"
 OPERATION_END = None
 ATTEMPT = {}
 CLAUDE_ACTIVE_ACCOUNT = None
+# Real (non-memoised) OS probes this run: evidence that each runs at most once.
+OS_READS = {"ps": 0, "keychain": 0, "desktop_observe": 0}
+# One reader run lasts at most the Claude operation budget, so these per-run
+# memos are never older than that. Only the Keychain memo is ever cleared.
+OS_MEMO: dict = {}
+OS_READS_FILE = None  # test mode only, set once the whole test config is validated
 CALLER = "touchbar"  # "statusline" for terminal status lines (any non-slots format)
 REQUEST_LOG_MAX_BYTES = 2_000_000
 # The app bundles this reader; the app and terminal status lines share this cache.
@@ -320,6 +325,33 @@ def grok_percentage(raw):
     return value if not isinstance(raw, bool) and value is not None and 0 <= value <= 100 else None
 
 
+def grok_product_rows(items, percent_key="usagePercent"):
+    """Per-product weekly shares in response order, names exactly as reported.
+    Rows without a product name or a valid percentage are dropped."""
+    if not isinstance(items, list):
+        return None
+    rows = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        product, percent = item.get("product"), grok_percentage(item.get(percent_key))
+        if isinstance(product, str) and product and percent is not None:
+            rows.append({"product": product, "percent": percent})
+    return rows
+
+
+def grok_products(snap, seven_day):
+    """The Grok card's product shares: null unless this sign-in's reading for the
+    current week carried a product list. No GrokBot row in that list means 0%."""
+    rows = grok_product_rows(snap.get("product_usage"), "percent")
+    end = parse_expiry(snap.get("period_end"))
+    if rows is None or end is None or end <= datetime.now(timezone.utc):
+        return None
+    bot = next((row["percent"] for row in rows if row["product"] == "GrokBot"), 0.0)
+    return {"rows": rows, "bot_percent": bot, "fetched_at": snap.get("seven_day_fetched_at"),
+            "is_fresh": seven_day["is_fresh"]}
+
+
 def grok_week_end(cfg):
     period = cfg.get("currentPeriod")
     if not isinstance(period, dict) or period.get("type") != "USAGE_PERIOD_TYPE_WEEKLY":
@@ -378,6 +410,7 @@ def fetch_grok_weekly(token, binding):
         "seven_day_observed_at": acquired if valid else None,
         "seven_day_freshness_basis": "api_acquisition" if valid else "unknown",
         "seven_day_reading_source": source,
+        "product_usage": grok_product_rows(cfg.get("productUsage")) if valid else None,
     }
     ATTEMPT["complete_acquisition"] = valid
     with cache_lock(path):
@@ -393,7 +426,7 @@ def fetch_grok_weekly(token, binding):
             # Retain the last measured aggregate for this account and week.
             # A partial response does not refresh its age or resurrect attribution.
             for field in ("percent", "fetched_at", "seven_day_fetched_at", "seven_day_observed_at",
-                          "seven_day_freshness_basis", "seven_day_reading_source"):
+                          "seven_day_freshness_basis", "seven_day_reading_source", "product_usage"):
                 snapshot[field] = previous.get(field)
         write_cache(path, snapshot)
     return snapshot
@@ -1024,16 +1057,28 @@ def poll_interval(snap, meta=None, *, provider=None):
     return 30 if meta.get("poll_interval_seconds") == 30 else 60
 
 
+def desktop_sample_defers(snap, window, end_key, now):
+    """A Desktop sample stands in for a poll only while it is under 60 s old,
+    bound to the active account, and its window's reset is already known."""
+    stamp = number(snap.get(window + "_fetched_at"))
+    account = snap.get("active_account")
+    end = parse_expiry(snap.get(end_key))
+    return (snap.get(window + "_freshness_basis") == "desktop_acquisition" and 0 < stamp <= now and now - stamp < 60
+            and isinstance(account, str) and account and snap.get(window + "_account") == account
+            and end is not None and end.timestamp() > now)
+
+
 def provider_deadline(snap, meta, interval):
     # Budget covers automatic callers even with partial/unknown native windows.
     due = number(meta.get("next_attempt_at"))
-    valid = [number(snap.get(w + "_fetched_at")) for w, _, _ in WINDOW_FIELDS
-             if snap.get(w + "_freshness_basis") in ("api_acquisition", "app_server_acquisition")
-             and 0 < number(snap.get(w + "_fetched_at")) <= time.time()]
+    now = time.time()
+    valid = [number(snap.get(w + "_fetched_at")) for w, _, e in WINDOW_FIELDS
+             if (snap.get(w + "_freshness_basis") in ("api_acquisition", "app_server_acquisition")
+                 and 0 < number(snap.get(w + "_fetched_at")) <= now)
+             or desktop_sample_defers(snap, w, e, now)]
     has_error = bool(snap.get("error") or meta.get("current_failure"))
     if valid and not has_error:
         due = max(due, min(valid) + interval)
-    now = time.time()
     if not has_error and any(number(snap.get("fetched_at")) < end.timestamp() <= now for _, _, e in WINDOW_FIELDS if (end := parse_expiry(snap.get(e))) is not None):
         # A reset invalidates the normal freshness deadline, never a backoff.
         due = min(due, now)
@@ -1160,6 +1205,8 @@ def log_request(name, attempted, meta=None, snap=None, deferred_by=None, deferre
                        next_attempt_at=round(number(ATTEMPT.get("next_attempt_at")), 3) or None)
             if name == "claude" and TEST_CONFIG is None:
                 row["desktop_code_running"] = bool(desktop_code_pids())
+            if name == "claude":
+                row["os_reads"] = dict(OS_READS)  # non-secret probe counts for this run
         if name == "claude":
             row["level"] = int(number(meta.get("rate_limit_failures")))
             row["recovery_state"] = "recovering" if recovering(meta) else "normal"
@@ -1201,12 +1248,19 @@ def note_request(name, attempted, deferred_by=None, deferred_until=None):
                       "deferred_by": deferred_by, "deferred_until": deferred_until}
 
 
+def run_account_view(name, snap):
+    """Claude's deadline judges Desktop samples against this run's active account."""
+    return {**snap, "active_account": CLAUDE_ACTIVE_ACCOUNT} if name == "claude" else snap
+
+
 def provider_snapshot(name: str, fetch, *, credential_binding: str | None = None) -> dict | None:
     global OPERATION_END, ATTEMPT
     path = grok_cache_path() if name == "grok" else cache_file("statusline-" + name + "-weekly.json")
     note_request(name, False)
-    if name == "claude":
-        observe_claude_desktop(path)
+    if name == "claude" and CACHE_ONLY:
+        observe_desktop_if_changed(path)
+    elif name == "claude":
+        observe_desktop(path)
     if CACHE_ONLY:
         return read_json(path)
     with cache_lock(path.with_name(path.name + ".fetch"), blocking=False) as acquired:
@@ -1240,7 +1294,7 @@ def provider_snapshot(name: str, fetch, *, credential_binding: str | None = None
             deferred_by = "server_retry" if server >= floor else "manual_floor"
         else:
             hard = max(number(cached.get("retry_at")), server, number(meta.get("recovery_next_at")))
-            deadline = max(hard, provider_deadline(cached, meta, interval))
+            deadline = max(hard, provider_deadline(run_account_view(name, cached), meta, interval))
             deferred_by = "server_retry" if server >= deadline else None
         if now < deadline:
             note_request(name, False, deferred_by, deadline)
@@ -1265,7 +1319,7 @@ def provider_snapshot(name: str, fetch, *, credential_binding: str | None = None
         finally:
             OPERATION_END = None
         if name == "claude" and not fresh:
-            observe_claude_desktop(path)
+            observe_desktop(path)
         raw_current = read_json(path) or {}
         current = raw_current
         if name == "grok" and raw_current.get("credential_binding") != credential_binding:
@@ -1314,7 +1368,7 @@ def provider_snapshot(name: str, fetch, *, credential_binding: str | None = None
         ATTEMPT.update(completed_at=time.time(), elapsed_seconds=time.monotonic()-began,
                        outcome=ATTEMPT.get("outcome", "unusable_response"),
                        credential_source=ATTEMPT.get("credential_source", "unavailable"),
-                       next_attempt_at=provider_deadline(current, meta, interval),
+                       next_attempt_at=provider_deadline(run_account_view(name, current), meta, interval),
                        recovery_state="recovering" if name == "claude" and recovering(meta) else "normal")
         history = meta.get("attempts")
         meta["attempts"] = (history if isinstance(history, list) else [])[-19:] + [ATTEMPT]
@@ -1358,10 +1412,25 @@ def claude_file_oauth() -> dict | None:
     return oauth if isinstance(oauth, dict) else None
 
 
-def claude_keychain_blob() -> dict | None:
+def claude_keychain_blob(*, fresh: bool = False) -> dict | None:
+    """The terminal sign-in, read at most once per run. `fresh` re-reads it:
+    renewal must see a token another process renewed under the refresh lock."""
+    if not fresh and "keychain" in OS_MEMO:
+        blob = OS_MEMO["keychain"]
+        return json.loads(json.dumps(blob)) if blob is not None else None
+    blob = read_keychain_blob()
+    OS_MEMO["keychain"] = blob
+    return json.loads(json.dumps(blob)) if blob is not None else None
+
+
+def read_keychain_blob() -> dict | None:
     if TEST_CONFIG is not None:
         store = TEST_CONFIG.get("claude_store_file")
-        return read_json(Path(store)) if store else None
+        if not store:
+            return None
+        OS_READS["keychain"] += 1
+        return read_json(Path(store))
+    OS_READS["keychain"] += 1
     try:
         raw = subprocess.check_output(
             ["security", "find-generic-password", "-s", CLAUDE_KEYCHAIN_SERVICE, "-w"],
@@ -1429,7 +1498,14 @@ def signed_claude_process(pid, identifier):
 
 
 def desktop_code_pids() -> list[int]:
-    """This user's processes running desktop Claude's bundled Claude Code."""
+    """This user's processes running desktop Claude's bundled Claude Code (one scan per run)."""
+    if "pids" not in OS_MEMO:
+        OS_MEMO["pids"] = scan_desktop_code_pids()
+    return list(OS_MEMO["pids"])
+
+
+def scan_desktop_code_pids() -> list[int]:
+    OS_READS["ps"] += 1
     root = str(Path.home() / "Library/Application Support/Claude")
     legacy_prefix = root + "/claude-code/"
     bundled_prefix = root + "/claude-code-fixed/"
@@ -1470,6 +1546,13 @@ def desktop_code_pids() -> list[int]:
 
 
 def claude_desktop_oauth() -> list[dict]:
+    """The running desktop sessions' credentials, inspected at most once per run."""
+    if "desktop_oauth" not in OS_MEMO:
+        OS_MEMO["desktop_oauth"] = scan_desktop_oauth()
+    return [dict(row) for row in OS_MEMO["desktop_oauth"]]
+
+
+def scan_desktop_oauth() -> list[dict]:
     """Read the running desktop session's token in memory; never save or renew it.
 
     Desktop Claude supplies its children with host-managed OAuth credentials,
@@ -1587,10 +1670,10 @@ def observe_claude_desktop(path):
     samples = desktop_windows(history, org, time.time()) if history else {}
     desktop_present = any(cached.get(window + "_reading_source") == "claude_desktop" for window in WINDOW_DURATION)
     if not samples and not desktop_present:
-        return
+        return True
     with cache_lock(path, blocking=False) as locked:
         if not locked:
-            return
+            return False
         current = read_json(path) or {}
         before = current.copy()
         now = time.time()
@@ -1623,6 +1706,61 @@ def observe_claude_desktop(path):
             current.pop("active_account", None)
         if current != before:
             write_cache(path, current)
+    return True
+
+
+def desktop_files():
+    if TEST_CONFIG is not None:
+        history = TEST_CONFIG.get("claude_desktop_history")
+        # The fixture's identity evidence lives in the test config file.
+        return (Path(history) if history else None), TEST_CONFIG_PATH
+    desktop = Path.home() / "Library/Application Support/Claude"
+    return desktop / "plan-usage-history.json", desktop / "config.json"
+
+
+def file_stamp(path):
+    try:
+        st = os.stat(path) if path is not None else None
+    except OSError:
+        return None
+    return [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns] if st else None
+
+
+def desktop_stamp() -> dict:
+    """Which Desktop history and config file contents an observation saw.
+    A config change is how a Desktop account switch shows up."""
+    history, config = desktop_files()
+    return {"history": file_stamp(history), "config": file_stamp(config)}
+
+
+def desktop_stamp_path() -> Path:
+    return cache_file("statusline-claude-desktop-stamp.json")
+
+
+def observe_desktop(path, stamp=None):
+    """Observe Desktop, then record the files and active account it saw.
+    The stamp is taken first, so a change during observation is seen next time."""
+    stamp = desktop_stamp() if stamp is None else stamp
+    OS_READS["desktop_observe"] += 1
+    if not observe_claude_desktop(path):
+        return  # another writer held the cache; the next read observes again
+    record = {"stamp": stamp, "active_account": CLAUDE_ACTIVE_ACCOUNT}
+    stamp_path = desktop_stamp_path()
+    if read_json(stamp_path) != record:
+        write_cache(stamp_path, record)
+
+
+def observe_desktop_if_changed(path):
+    """Cache-only reads observe Desktop only when its files changed since the
+    last observation; otherwise they keep the account that observation found."""
+    global CLAUDE_ACTIVE_ACCOUNT
+    stamp = desktop_stamp()
+    stored = read_json(desktop_stamp_path()) or {}
+    account = stored.get("active_account")
+    if stored.get("stamp") == stamp and "active_account" in stored and (account is None or isinstance(account, str)):
+        CLAUDE_ACTIVE_ACCOUNT = account
+        return
+    observe_desktop(path, stamp)
 
 
 def oauth_access(oauth: dict | None) -> str | None:
@@ -1695,6 +1833,7 @@ def claude_store_write(blob: dict) -> bool:
     Credentials never go in process arguments, so an oversized item is refused."""
     if TEST_CONFIG is not None:
         write_cache(Path(TEST_CONFIG["claude_store_file"]), blob)
+        OS_MEMO.pop("keychain", None)
         return True
     command = claude_store_command(blob)
     if len(command) > SECURITY_STDIN_LIMIT:
@@ -1704,6 +1843,9 @@ def claude_store_write(blob: dict) -> bool:
                               capture_output=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return False
+    if done.returncode == 0:
+        # Later readers this run must see the renewed sign-in.
+        OS_MEMO.pop("keychain", None)
     return done.returncode == 0
 
 
@@ -1772,7 +1914,7 @@ def renew_claude_terminal(active_account=None) -> str:
     with claude_refresh_lock() as held:
         if not held:
             return "lock_busy"
-        blob = claude_keychain_blob() or {}
+        blob = claude_keychain_blob(fresh=True) or {}
         oauth = blob.get("claudeAiOauth")
         if not isinstance(oauth, dict) or not oauth.get("refreshToken"):
             return "not_needed"
@@ -1925,16 +2067,18 @@ def remember_claude_limits(limits: dict, payload: dict | None = None) -> None:
     path = cache_file("statusline-claude-weekly.json")
     with cache_lock(path):
         current = read_json(path) or {}
+        before = dict(current)
         for src, pct_key, end_key in WINDOW_FIELDS:
             if pct_key not in snap or current.get(src + "_reading_source") == "claude_desktop": continue
-            # Unchanged native replay must not erase a trusted API acquisition.
+            # Unchanged native replay must not erase a trusted API acquisition,
+            # and rewriting it only to move observed_at would wake every reader.
             if current.get(pct_key) == snap[pct_key] and current.get(end_key) == snap[end_key]:
-                current[src + "_observed_at"] = snap[src + "_observed_at"]
                 continue
             for key in window_keys(src, pct_key, end_key):
                 current[key] = snap[key]
         current.setdefault("source", "claude_code")
-        write_cache(path, current)
+        if current != before:
+            write_cache(path, current)
 
 def fetch_claude_weekly() -> dict | None:
     started_at = time.time()
@@ -1975,7 +2119,7 @@ def fetch_claude_weekly() -> dict | None:
     if not snap:
         record_fetch_error(path, "network_error" if code is None else "usage_unavailable", 60, started_at)
         return None
-    observe_claude_desktop(path)
+    observe_desktop(path)
     current_account = CLAUDE_ACTIVE_ACCOUNT
     if ((active_account and current_account != active_account)
             or (current_account and current_account != binding)):
@@ -2682,6 +2826,8 @@ def touch_card(name: str, *, weekly_when: str, grok_snapshot: dict | None = None
         card[window]["unavailable_reason"] = reasons.get(window) if isinstance(reasons, dict) else None
         sources.add(card[window]["reading_source"])
     card["reading_source"] = next(iter(sources)) if len(sources) == 1 else "mixed"
+    if provider == "grok":
+        card["products"] = grok_products(snap, card["seven_day"])
     return card
 
 
@@ -2702,7 +2848,7 @@ def render_slots(payload: dict, home: Path, trigger: str) -> None:
 
 
 def configure_refresh(argv):
-    global TEST_CONFIG, TEST_CONFIG_PATH, REFRESH_REASON, CACHE_ONLY, SELECTED_PROVIDER
+    global TEST_CONFIG, TEST_CONFIG_PATH, REFRESH_REASON, CACHE_ONLY, SELECTED_PROVIDER, OS_READS_FILE
     global CLAUDE_USAGE_URL, CODEX_USAGE_URL, CREDITS_URL, SUBS_URL
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--provider", choices=["all", "claude", "codex", "grok"], default="all")
@@ -2745,6 +2891,7 @@ def configure_refresh(argv):
             isolated(TEST_CONFIG["codex_app_server"], "Codex app-server fixture")
         if TEST_CONFIG.get("claude_desktop_history"):
             isolated(TEST_CONFIG["claude_desktop_history"], "Claude Desktop history")
+        reads_file = isolated(TEST_CONFIG["os_reads_file"], "OS read counts") if TEST_CONFIG.get("os_reads_file") else None
         if TEST_CONFIG.get("grok_home"):
             home = isolated(TEST_CONFIG["grok_home"], "Grok home")
             isolated(str(home / "auth.json"), "Grok sign-in")
@@ -2757,6 +2904,7 @@ def configure_refresh(argv):
         CLAUDE_USAGE_URL, CODEX_USAGE_URL = TEST_CONFIG["claude_url"], TEST_CONFIG["codex_url"]
         CREDITS_URL = TEST_CONFIG.get("grok_url", "")
         SUBS_URL = TEST_CONFIG.get("grok_subscription_url", "")
+        OS_READS_FILE = reads_file
     return rest
 
 
@@ -2797,6 +2945,14 @@ def caller_for(fmt: str) -> str:
 
 
 def main() -> None:
+    try:
+        run()
+    finally:
+        if OS_READS_FILE is not None:
+            write_cache(OS_READS_FILE, OS_READS)
+
+
+def run() -> None:
     global CALLER
     fmt, slot = parse_cli(configure_refresh(sys.argv[1:]))
     CALLER = caller_for(fmt)
