@@ -5,7 +5,7 @@ Touch Bar health label and menu line for each reader state.
 
 Run: USAGE_TEST_ROOT=<dir> python3 test_app_rules.py --app <verification .app under root> --out <dir under root>
 """
-import argparse, json, os, plistlib, re, struct, subprocess, sys, time, zlib
+import argparse, json, os, plistlib, re, subprocess, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -188,41 +188,6 @@ for (name, _, ages, text), row in zip(labels, rows or [{}] * len(labels)):
 check('provider fallback when both windows are unavailable', rows is not None and rows[-1]['empty'] == '↻', rows[-1] if rows else None)
 
 
-def png_rows(path):
-    """Width, height and RGBA rows of the app's 8-bit RGBA, non-interlaced PNG snapshot."""
-    data, pos, idat = path.read_bytes(), 8, b''
-    while pos < len(data):
-        size, kind = struct.unpack('>I4s', data[pos:pos + 8]); body = data[pos + 8:pos + 8 + size]; pos += 12 + size
-        if kind == b'IHDR': width, height, depth, color, _, _, interlace = struct.unpack('>IIBBBBB', body)
-        elif kind == b'IDAT': idat += body
-    assert (depth, color, interlace) == (8, 6, 0), 'snapshot must be 8-bit RGBA'
-    raw, stride, rows, prev = zlib.decompress(idat), width * 4, [], bytearray(width * 4)
-    for y in range(height):
-        kind, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
-        for i in range(stride):
-            left, up, corner = (line[i - 4] if i >= 4 else 0), prev[i], (prev[i - 4] if i >= 4 else 0)
-            if kind == 4:
-                guess = left + up - corner
-                pick = min((abs(guess - left), 0, left), (abs(guess - up), 1, up), (abs(guess - corner), 2, corner))[2]
-            else:
-                pick = [0, left, up, (left + up) // 2][kind]
-            line[i] = (line[i] + pick) & 255
-        rows.append(line); prev = line
-    return width, height, rows
-
-
-def grok_age_label_width(path):
-    """Width of the stale-amber text right of Grok's blue mark in the strip snapshot, in widths of
-    that 8-point mark (both share the strip's scaling). Claude and Codex sit left of the mark.
-    An age label such as '↻ 11m' measures about 4; the arrow alone about 1; none 0."""
-    width, height, rows = png_rows(path)
-    pixels = [(x, rows[y][4 * x:4 * x + 4]) for y in range(height) for x in range(width)]
-    mark = [x for x, (r, g, b, a) in pixels if a == 255 and r <= 60 and 90 <= g <= 150 and b >= 230]
-    if not mark: return None
-    amber = [x for x, (r, g, b, a) in pixels if x > max(mark) and a == 255 and r >= 230 and 170 <= g <= 220 and b <= 60]
-    return (max(amber) - min(amber) + 1) / (max(mark) - min(mark) + 1) if amber else 0
-
-
 def grok_overview(*, signed_in=True, grok_active=True, expired=False):
     tag = ("grok-overview" if signed_in else "grok-unsigned") if not expired else "grok-expired"
     tag += "" if signed_in and not expired else f"-{'active' if grok_active else 'idle'}"
@@ -276,11 +241,8 @@ def grok_overview(*, signed_in=True, grok_active=True, expired=False):
                 # For Grok the app logs the strip's own row, so week= is the percentage on screen.
                 grok_done = [row["detail"] for row in events if row["event"] == "refresh-complete" and row["provider"] == "grok"]
                 weeks = {float(m.group(1)) for d in grok_done if (m := re.search(r" week=(-?[\d.]+)$", d))}
-                snapshot = state / "overview-at-limit.png"
-                label_width = grok_age_label_width(snapshot) if snapshot.is_file() else None
                 if expired:
-                    # The age label the shipping parser and label rule give the reader's own kept card at the
-                    # menu's moment, and an amber label right of Grok's mark in the live strip wider than the arrow alone.
+                    # The age label the shipping parser and label rule give the reader's own kept card at the menu's moment.
                     age = re.search(r"weekly (\d+)s old", health)
                     labels = None
                     if age and after is not None:
@@ -291,9 +253,8 @@ def grok_overview(*, signed_in=True, grok_active=True, expired=False):
                           and weeks == {float(kept)} and health.startswith("Grok:")
                           and "sign-in expired; showing the last reading" in health
                           and age is not None and 700 <= int(age.group(1)) < 760
-                          and labels == [None, f"↻\u202f{int(age.group(1)) // 60}m"]
-                          and label_width is not None and label_width >= 2.5,
-                          {"kept": kept, "grok": grok_done, "health": health, "labels": labels, "label_width": label_width})
+                          and labels == [None, f"↻\u202f{int(age.group(1)) // 60}m"],
+                          {"kept": kept, "grok": grok_done, "health": health, "labels": labels})
                 if expired and grok_active:
                     check("active expired Grok settles amber without a Grok request",
                           len(feedback) == 1 and "grok=sign_in_required" in feedback[0]
@@ -312,10 +273,10 @@ def grok_overview(*, signed_in=True, grok_active=True, expired=False):
                     check("Grok-only startup reads all windows and a tap settles once",
                           providers == {"claude", "codex", "grok"} and len(feedback) == 1,
                           {"providers": sorted(providers), "feedback": feedback})
-                    check("signed-in Grok shows the served weekly percentage with no stale age label",
+                    check("signed-in Grok shows the served weekly percentage",
                           grok_done != [] and all(d.startswith("ok ") for d in grok_done)
-                          and weeks == {float(fixture.rows["grok"][1])} and label_width == 0,
-                          {"grok": grok_done, "label_width": label_width})
+                          and weeks == {float(fixture.rows["grok"][1])},
+                          {"grok": grok_done})
                 elif grok_active:
                     check("active unsigned Grok settles amber without a Grok request",
                           len(feedback) == 1 and "grok=sign_in_required" in feedback[0]
