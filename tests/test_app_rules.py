@@ -69,8 +69,12 @@ for row, (schedule, eligible) in zip(actual or [], expected):
     ok = ok and row['schedules'] == schedule and row['eligible'] == eligible
 check(f'limit notification rules ({len(cases)} cases)', ok, r.stderr or actual)
 (OUT / 'notification-rules/rules-ledger.json').write_text('{corrupt')
-r, _ = run('notification-rules', {'cases': cases}, 'notification-rules')
-check('corrupt notification ledger fails closed', r.returncode != 0, r.returncode)
+r, repaired = run('notification-rules', {'cases': cases}, 'notification-rules')
+aside = sorted((OUT / 'notification-rules').glob('rules-ledger.json.corrupt-*'))
+outcome = lambda rows: [(row['case'], row['eligible'], row['schedules']) for row in rows or []]
+check('corrupt notification ledger is moved aside and replaced',
+      repaired is not None and actual is not None and len(aside) == 1 and aside[0].read_text() == '{corrupt'
+      and repaired[0].get('repaired') == aside[0].name and outcome(repaired) == outcome(actual), r.stderr or repaired)
 legacy_id = f'usage-limit.claude.five_hour.{int(reset)}'
 old_schedule = now - 30
 legacy_cases = [

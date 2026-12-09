@@ -95,6 +95,20 @@ struct UsageWarningLedger: Codable {
         guard FileManager.default.fileExists(atPath: url.path) else { return UsageWarningLedger() }
         return try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
     }
+    /// A ledger that exists but does not decode is moved aside as `<name>.corrupt-<unix seconds>`
+    /// and replaced by a fresh one, so warnings keep working; a warning for the current window
+    /// may repeat once. A file that cannot be read, moved or replaced still throws.
+    static func loadRepairing(_ url: URL) throws -> (ledger: UsageWarningLedger, repairedTo: URL?) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return (UsageWarningLedger(), nil) }
+        let data = try Data(contentsOf: url)
+        if let ledger = try? JSONDecoder().decode(Self.self, from: data) { return (ledger, nil) }
+        let aside = url.deletingLastPathComponent()
+            .appendingPathComponent("\(url.lastPathComponent).corrupt-\(Int(Date().timeIntervalSince1970))")
+        try FileManager.default.moveItem(at: url, to: aside)
+        let fresh = UsageWarningLedger()
+        try fresh.save(url)
+        return (fresh, aside)
+    }
     func save(_ url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(self).write(to: url, options: .atomic)
@@ -184,6 +198,7 @@ final class UsageNotifications: NSObject, UNUserNotificationCenterDelegate {
     var changed: (() -> Void)?
     var report: ((String, String) -> Void)?
     private var ledgerError = false
+    private var pendingRepairReport: String?
     private var windows: [UsageWarningWindow] = []
     private var activeSince: TimeInterval?
     private var retries: [String: Double] = [:]
@@ -197,8 +212,11 @@ final class UsageNotifications: NSObject, UNUserNotificationCenterDelegate {
         self.ledgerURL = ledgerURL
         super.init()
         center.delegate = self
-        do { ledger = try UsageWarningLedger.load(ledgerURL) }
-        catch { ledgerError = true; status = "Usage notifications: ledger unreadable" }
+        do {
+            let loaded = try UsageWarningLedger.loadRepairing(ledgerURL)
+            ledger = loaded.ledger
+            pendingRepairReport = loaded.repairedTo?.lastPathComponent
+        } catch { ledgerError = true; status = "Usage notifications: ledger unreadable" }
     }
     @discardableResult private func save() -> Bool {
         guard !ledgerError else { return false }
@@ -211,6 +229,11 @@ final class UsageNotifications: NSObject, UNUserNotificationCenterDelegate {
         }
     }
     func start() {
+        // report is assigned after init, so a repair made while loading is logged here, once.
+        if let aside = pendingRepairReport {
+            pendingRepairReport = nil
+            report?("notification-ledger-repaired", aside)
+        }
         Task { @MainActor in
             await reconcileNativeNotifications()
             for id in ledger.intents.keys {
@@ -405,7 +428,8 @@ func runNotificationRules(input: URL, output: URL) throws {
     let cases = raw["cases"] as! [[String: Any]]
     let ledgerURL = output.deletingLastPathComponent().appendingPathComponent("rules-ledger.json")
     if let seed = raw["seed"] { try JSONSerialization.data(withJSONObject: seed).write(to: ledgerURL, options: .atomic) }
-    var ledger = try UsageWarningLedger.load(ledgerURL)
+    let loaded = try UsageWarningLedger.loadRepairing(ledgerURL)
+    var ledger = loaded.ledger
     var results = [[String: Any]]()
     for row in cases {
         let now = row["now"] as! Double
@@ -423,6 +447,7 @@ func runNotificationRules(input: URL, output: URL) throws {
         ledger = try UsageWarningLedger.load(ledgerURL)
         results.append(["case": row["case"]!, "eligible": id != nil, "schedules": schedules])
     }
+    if let aside = loaded.repairedTo, !results.isEmpty { results[0]["repaired"] = aside.lastPathComponent }
     try JSONSerialization.data(withJSONObject: results, options: .prettyPrinted).write(to: output, options: .atomic)
 }
 #endif
@@ -432,7 +457,8 @@ func runMonitoringRules(input: URL, output: URL) throws {
     let raw = try JSONSerialization.jsonObject(with: Data(contentsOf: input)) as! [String: Any]
     let ledgerURL = output.deletingLastPathComponent().appendingPathComponent("monitoring-ledger.json")
     if let seed = raw["seed"] { try JSONSerialization.data(withJSONObject: seed).write(to: ledgerURL, options: .atomic) }
-    var ledger = try UsageWarningLedger.load(ledgerURL)
+    let loaded = try UsageWarningLedger.loadRepairing(ledgerURL)
+    var ledger = loaded.ledger
     var results = [[String: Any]]()
     for row in raw["cases"] as! [[String: Any]] {
         let now = row["now"] as! Double
@@ -455,6 +481,7 @@ func runMonitoringRules(input: URL, output: URL) throws {
         ledger = try UsageWarningLedger.load(ledgerURL)
         results.append(["case": row["case"]!, "eligible": eligibleKinds, "scheduled": scheduled, "ledger": try JSONSerialization.jsonObject(with: JSONEncoder().encode(ledger))])
     }
+    if let aside = loaded.repairedTo, !results.isEmpty { results[0]["repaired"] = aside.lastPathComponent }
     try JSONSerialization.data(withJSONObject: results, options: .prettyPrinted).write(to: output, options: .atomic)
 }
 #endif

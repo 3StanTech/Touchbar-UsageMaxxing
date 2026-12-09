@@ -36,9 +36,7 @@ final class LifecycleLauncher: NSObject, NSApplicationDelegate {
         started = true
         // A launcher start (login, install, launchctl) is deliberate, not a UI crash: the crash
         // budget starts over, while a recorded Quit still holds.
-        if !state.recoveryAttempts.isEmpty || state.exhaustedAt != nil {
-            state.recoveryAttempts.removeAll()
-            state.exhaustedAt = nil
+        if state.budget.reset() {
             LifecycleFiles.appendLauncherLog(event: "recovery-budget-reset", generation: state.generation, providers: state.activeProviders, detail: "launcher-start")
         }
         do {
@@ -135,14 +133,14 @@ final class LifecycleLauncher: NSObject, NSApplicationDelegate {
             let bornAfterQuit = identities.contains { $0.startTime > suppression.at }
             if bornAfterQuit {
                 state.intentionalQuit = nil
-                state.recoveryAttempts.removeAll()
-                state.exhaustedAt = nil
+                _ = state.budget.reset()
                 LifecycleFiles.appendLauncherLog(event: "quit-released-new-identity", generation: state.generation, providers: state.activeProviders)
             }
         }
-        if !newIdentities.isEmpty {
-            state.recoveryAttempts.removeAll()
-            state.exhaustedAt = nil
+        // New CLI processes alone never reset the crash budget: a UI that crashes on launch
+        // would otherwise relaunch every 10 s while CLIs keep starting.
+        if !newIdentities.isEmpty, state.budget.newWork(identityStarts: newIdentities.map(\.startTime), now: now) {
+            LifecycleFiles.appendLauncherLog(event: "recovery-budget-reset", generation: state.generation, providers: state.activeProviders, detail: "new-work-after-cooldown")
         }
 
         if let record = uiRecord {
@@ -158,8 +156,7 @@ final class LifecycleLauncher: NSObject, NSApplicationDelegate {
                 state.launchRequest = nil
                 if record.launchMode == "manual" {
                     state.intentionalQuit = nil
-                    state.recoveryAttempts.removeAll()
-                    state.exhaustedAt = nil
+                    _ = state.budget.reset()
                     LifecycleFiles.appendLauncherLog(event: "manual-ui-launch", generation: state.generation, providers: state.activeProviders)
                 } else if tokenMatches {
                     LifecycleFiles.appendLauncherLog(event: "ui-adopted", generation: state.generation, providers: state.activeProviders)
@@ -173,16 +170,18 @@ final class LifecycleLauncher: NSObject, NSApplicationDelegate {
 
         if let request = state.launchRequest, now - request.requestedAt >= 20 {
             state.launchRequest = nil
-            if request.reason != "recovery" { state.recoveryAttempts.append(now) }
-            state.recoveryAttempts = state.recoveryAttempts.filter { now - $0 < 60 }
-            if state.recoveryAttempts.count >= 3, state.exhaustedAt == nil {
-                state.exhaustedAt = now
+            if request.reason != "recovery" { state.budget.noteAttempt(at: now) }
+            if state.budget.exhaustIfSpent(at: now) {
                 LifecycleFiles.appendLauncherLog(event: "recovery-exhausted", generation: state.generation, providers: state.activeProviders)
             }
             LifecycleFiles.appendLauncherLog(event: "launch-timeout", generation: state.generation, providers: state.activeProviders, detail: request.reason)
         }
 
-        if state != before { commit(event: "state-change", detail: reason) }
+        if !state.budget.isClear, state.budget.uiStable(startedAt: state.uiStartedAt, running: state.uiProcess?.isRunning() == true, now: now) {
+            LifecycleFiles.appendLauncherLog(event: "recovery-budget-reset", generation: state.generation, providers: state.activeProviders, detail: "stable-ui")
+        }
+
+        if LifecycleState.needsCommit(before, state) { commit(event: "state-change", detail: reason) }
         evaluateLaunch(now: now)
     }
 
@@ -196,14 +195,12 @@ final class LifecycleLauncher: NSObject, NSApplicationDelegate {
         guard isRecovery || !state.activeProviders.isEmpty else { return }
         if let lastLaunch = state.lastUILaunchAt, now - lastLaunch < 10 { return }
 
-        state.recoveryAttempts = state.recoveryAttempts.filter { now - $0 < 60 }
-        if isRecovery {
-            guard state.recoveryAttempts.count < 3 else {
-                state.exhaustedAt = now
+        if isRecovery, !state.budget.canLaunch {
+            if state.budget.exhaustIfSpent(at: now) {
                 LifecycleFiles.appendLauncherLog(event: "recovery-exhausted", generation: state.generation, providers: state.activeProviders)
                 commit(event: "recovery-exhausted")
-                return
             }
+            return
         }
         startUI(reason: isRecovery ? "recovery" : "activity", at: now)
     }
@@ -215,7 +212,7 @@ final class LifecycleLauncher: NSObject, NSApplicationDelegate {
         let request = LaunchRequest(token: token, requestedAt: now, reason: reason)
         state.launchRequest = request
         state.lastUILaunchAt = now
-        if reason == "recovery" { state.recoveryAttempts.append(now) }
+        if reason == "recovery" { state.budget.noteAttempt(at: now) }
         commit(event: "launch-request", detail: reason)
 
         let configuration = NSWorkspace.OpenConfiguration()
@@ -237,10 +234,8 @@ final class LifecycleLauncher: NSObject, NSApplicationDelegate {
                 if error != nil {
                     let failedAt = Date().timeIntervalSince1970
                     self.state.launchRequest = nil
-                    if reason != "recovery" { self.state.recoveryAttempts.append(failedAt) }
-                    self.state.recoveryAttempts = self.state.recoveryAttempts.filter { failedAt - $0 < 60 }
-                    if self.state.recoveryAttempts.count >= 3, self.state.exhaustedAt == nil {
-                        self.state.exhaustedAt = failedAt
+                    if reason != "recovery" { self.state.budget.noteAttempt(at: failedAt) }
+                    if self.state.budget.exhaustIfSpent(at: failedAt) {
                         LifecycleFiles.appendLauncherLog(event: "recovery-exhausted", generation: self.state.generation, providers: self.state.activeProviders)
                     }
                     LifecycleFiles.appendLauncherLog(event: "launch-failed", generation: self.state.generation, providers: self.state.activeProviders, detail: reason)
@@ -263,9 +258,130 @@ final class LifecycleLauncher: NSObject, NSApplicationDelegate {
     }
 }
 
+#if PROVIDER_TEST
+// Drives the launcher's pure rules (crash budget, commit rule, argv cache, log rotation) from a
+// scripted input, so tests run the shipping code without a login session or a live UI.
+enum LifecycleRules {
+    static func guarded(_ path: String) -> URL {
+        let work = ProcessInfo.processInfo.environment["USAGE_TEST_ROOT"] ?? ""
+        guard work.hasPrefix("/") else { fatalError("USAGE_TEST_ROOT must be an absolute path") }
+        let root = URL(fileURLWithPath: work).resolvingSymlinksInPath().standardizedFileURL.path
+        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
+        guard path.hasPrefix("/"), url.path.hasPrefix(root + "/") else { fatalError("Verification paths must be inside execution artifacts") }
+        return url
+    }
+
+    static func run(input: URL, output: URL) throws {
+        let raw = try JSONSerialization.jsonObject(with: Data(contentsOf: input)) as! [String: Any]
+        var results = [[String: Any]]()
+        for scenario in raw["scenarios"] as! [[String: Any]] {
+            let name = scenario["name"] as! String
+            switch scenario["kind"] as! String {
+            case "budget": results.append(["name": name, "steps": budget(scenario["events"] as! [[String: Any]])])
+            case "commit": results.append(["name": name, "commits": commit(scenario["changes"] as! [String])])
+            case "scan-cache": results.append(["name": name, "scans": scanCache(scenario["scans"] as! [[[String: Any]]])])
+            case "log":
+                let count = scenario["count"] as! Int
+                for index in 0..<count {
+                    LifecycleFiles.appendLauncherLog(event: "test-row", generation: index, providers: ["claude"], detail: String(repeating: "x", count: 200))
+                }
+                results.append(["name": name, "appended": count, "path": LifecyclePaths.launcherLog.path])
+            default: throw CocoaError(.featureUnsupported)
+            }
+        }
+        try JSONSerialization.data(withJSONObject: results, options: .prettyPrinted).write(to: output, options: .atomic)
+    }
+
+    // The same calls the launcher makes: a failed or timed-out launch notes an attempt and may
+    // exhaust the budget; every tick checks for a stable UI and for new work after the cooldown.
+    static func budget(_ events: [[String: Any]]) -> [[String: Any]] {
+        var budget = RecoveryBudget(attempts: [], exhaustedAt: nil)
+        var uiStartedAt: TimeInterval?
+        var uiRunning = false
+        var steps = [[String: Any]]()
+        for event in events {
+            let at = event["at"] as! Double
+            var reset = ""
+            switch event["event"] as! String {
+            case "launch-failed":
+                budget.noteAttempt(at: at)
+                _ = budget.exhaustIfSpent(at: at)
+            case "ui-up": uiStartedAt = at; uiRunning = true
+            case "ui-down": uiRunning = false
+            case "new-identity":
+                if budget.newWork(identityStarts: [event["start"] as! Double], now: at) { reset = "new-work-after-cooldown" }
+            case "launcher-start", "manual-launch":
+                if budget.reset() { reset = event["event"] as! String }
+            case "tick": break
+            default: fatalError("unknown budget event")
+            }
+            if !budget.isClear, budget.uiStable(startedAt: uiStartedAt, running: uiRunning, now: at) { reset = "stable-ui" }
+            steps.append(["at": at, "attempts": budget.attempts.count, "exhausted": budget.exhaustedAt != nil,
+                          "canLaunch": budget.canLaunch, "reset": reset])
+        }
+        return steps
+    }
+
+    static func commit(_ changes: [String]) -> [[String: Any]] {
+        let session = AuditSessionKey(bootSessionUUID: UUID().uuidString, securitySessionID: 1, uid: getuid())
+        let identity = ProcessIdentity(provider: "claude", pid: 4242, executablePath: "/usr/local/bin/claude", bundleIdentifier: nil, startSeconds: 1_800_000_000, startMicroseconds: 1)
+        var before = LifecycleState.fresh(session: session)
+        before.identities = [identity]
+        before.activeProviders = ["claude"]
+        return changes.map { change in
+            var after = before
+            switch change {
+            case "identities":
+                after.identities.append(ProcessIdentity(provider: "claude", pid: 4343, executablePath: "/usr/local/bin/claude", bundleIdentifier: nil, startSeconds: 1_800_000_100, startMicroseconds: 2))
+            case "providers": after.activeProviders = ["claude", "grok"]
+            case "quit": after.intentionalQuit = QuitSuppression(instanceID: "ui", at: 1_800_000_200, baselineIdentities: [identity])
+            case "launch-request": after.launchRequest = LaunchRequest(token: "t", requestedAt: 1_800_000_300, reason: "activity")
+            case "recovery": after.budget.noteAttempt(at: 1_800_000_400)
+            case "session": after.sessionActive = false
+            default: fatalError("unknown commit change")
+            }
+            return ["change": change, "needsCommit": LifecycleState.needsCommit(before, after)]
+        }
+    }
+
+    // Each scan is a process table of (pid, start, name); the lookup counts the argv reads.
+    static func scanCache(_ scans: [[[String: Any]]]) -> [[String: Any]] {
+        var cache = LaunchNameCache()
+        return scans.map { table in
+            var reads = 0
+            var names = [pid_t: String]()
+            var listed = Set<pid_t>()
+            for row in table {
+                let pid = pid_t(row["pid"] as! Int)
+                listed.insert(pid)
+                names[pid] = row["name"] as? String
+            }
+            var correct = true
+            for row in table {
+                let pid = pid_t(row["pid"] as! Int)
+                let found = cache.name(pid: pid, start: UInt64(row["start"] as! Int), lookup: { reads += 1; return names[$0] })
+                correct = correct && found == names[pid]
+            }
+            cache.prune(keeping: listed)
+            return ["reads": reads, "cached": cache.count, "namesMatch": correct]
+        }
+    }
+}
+#endif
+
 @main
 enum UsageTouchBarLauncherMain {
     static func main() {
+        #if PROVIDER_TEST
+        let args = CommandLine.arguments
+        if args.count == 4 && args[1] == "--lifecycle-rules" {
+            do { try LifecycleRules.run(input: LifecycleRules.guarded(args[2]), output: LifecycleRules.guarded(args[3])) }
+            catch { fputs("Lifecycle rules failed\n", stderr); exit(2) }
+            return
+        }
+        #else
+        guard !CommandLine.arguments.dropFirst().contains(where: { $0.hasPrefix("--lifecycle-") }) else { exit(2) }
+        #endif
         guard let session = AuditSessionKey.current() else { exit(78) }
         do {
             guard let lock = try AdvisoryFileLock.acquire(LifecyclePaths.launcherLock) else { exit(0) }

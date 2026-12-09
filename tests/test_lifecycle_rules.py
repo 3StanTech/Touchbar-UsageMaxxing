@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Launcher rules through the real built verification launcher (no login session or UI needed):
+the UI crash budget, which state changes are written, the per-process argv cache and the
+launcher log's rotation.
+
+Run: USAGE_TEST_ROOT=<dir> python3 test_lifecycle_rules.py --app <verification .app under root> --out <dir under root>
+"""
+import argparse, json, os, plistlib, subprocess, sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixture_usage import guard  # noqa: E402
+
+p = argparse.ArgumentParser(); p.add_argument('--app', required=True); p.add_argument('--out', required=True); a = p.parse_args()
+APP, OUT = guard(a.app), guard(a.out)
+OUT.mkdir(parents=True, exist_ok=True)
+LAUNCHER = APP / 'Contents/Library/LoginItems/UsageTouchBarLauncher.app'
+assert plistlib.loads((LAUNCHER / 'Contents/Info.plist').read_bytes())['CFBundleIdentifier'] == 'local.agents.usagetouchbar.provider-verification.launcher', 'verification launcher required'
+EXE = LAUNCHER / 'Contents/MacOS/UsageTouchBarLauncher'
+results = []
+
+
+def check(name, condition, detail=None):
+    results.append({'case': name, 'result': 'pass' if condition else 'fail', **({'detail': detail} if not condition else {})})
+
+
+def run(scenarios, tag, env=None):
+    root = OUT / tag; root.mkdir(parents=True, exist_ok=True)
+    inp, out = root / 'input.json', root / 'output.json'
+    inp.write_text(json.dumps({'scenarios': scenarios}))
+    r = subprocess.run([str(EXE), '--lifecycle-rules', str(inp), str(out)], capture_output=True, text=True, timeout=20,
+                       env={**os.environ, **(env or {})})
+    return r, ({row['name']: row for row in json.loads(out.read_text())} if r.returncode == 0 else {})
+
+
+def budget(name, events):
+    return {'name': name, 'kind': 'budget', 'events': [dict(zip(('at', 'event'), e[:2]), **({'start': e[2]} if len(e) > 2 else {})) for e in events]}
+
+
+# Crash budget. Times are seconds from the first failure.
+T = 1_800_000_000.0
+EXHAUSTED_AT = T + 24
+scenarios = [
+    budget('three failures then new work', [
+        (T, 'launch-failed'), (T + 12, 'launch-failed'), (T + 24, 'launch-failed'),
+        (T + 300, 'new-identity', T + 299),                        # a CLI 5 min later
+        (EXHAUSTED_AT + 599, 'new-identity', EXHAUSTED_AT + 599),  # 1 s short of the cooldown
+        (EXHAUSTED_AT + 601, 'new-identity', EXHAUSTED_AT + 601),  # 10 min + 1 s after exhaustion
+        (T + 700, 'launch-failed'), (T + 712, 'launch-failed'), (T + 724, 'launch-failed'),
+    ]),
+    budget('stable UI resets, a shorter run does not', [
+        (T, 'launch-failed'), (T + 1, 'ui-up'), (T + 60, 'tick'), (T + 60, 'ui-down'),
+        (T + 70, 'launch-failed'), (T + 71, 'ui-up'), (T + 131, 'tick'),
+    ]),
+    budget('a UI that crashes after 40 s still stops', [
+        (T, 'launch-failed'), (T + 40, 'launch-failed'), (T + 80, 'launch-failed'), (T + 3600, 'tick'),
+    ]),
+    budget('launcher start and manual launch reset', [
+        (T, 'launch-failed'), (T + 12, 'launch-failed'), (T + 24, 'launch-failed'), (T + 30, 'launcher-start'),
+        (T + 40, 'launch-failed'), (T + 50, 'manual-launch'),
+    ]),
+    {'name': 'commit rule', 'kind': 'commit', 'changes': ['identities', 'providers', 'quit', 'launch-request', 'recovery', 'session']},
+]
+
+# argv cache: a stable table of 500 processes over 10 scans, then one pid reused and one gone.
+table = [{'pid': 1000 + i, 'start': 5_000_000 + i, 'name': ['claude', 'codex', 'grok', 'zsh', None][i % 5]} for i in range(500)]
+reused = [dict(row, start=row['start'] + 99, name='node') if row['pid'] == 1001 else row for row in table if row['pid'] != 1002]
+scenarios.append({'name': 'argv cache', 'kind': 'scan-cache', 'scans': [table] * 10 + [reused, reused]})
+
+r, out = run(scenarios, 'rules')
+check('lifecycle rules run', r.returncode == 0, r.stderr or r.returncode)
+
+
+def steps(name):
+    return [(s['attempts'], s['exhausted'], s['canLaunch'], s['reset']) for s in out.get(name, {}).get('steps', [])]
+
+
+check('three failed launches exhaust; new work before 10 min does not reset; after 10 min allows one more round of three',
+      steps('three failures then new work') == [
+          (1, False, True, ''), (2, False, True, ''), (3, True, False, ''),
+          (3, True, False, ''), (3, True, False, ''), (0, False, True, 'new-work-after-cooldown'),
+          (1, False, True, ''), (2, False, True, ''), (3, True, False, ''),
+      ], steps('three failures then new work'))
+check('UI up 59 s keeps the attempts; up 60 s resets them',
+      steps('stable UI resets, a shorter run does not') == [
+          (1, False, True, ''), (1, False, True, ''), (1, False, True, ''), (1, False, True, ''),
+          (2, False, True, ''), (2, False, True, ''), (0, False, True, 'stable-ui'),
+      ], steps('stable UI resets, a shorter run does not'))
+check('a UI that crashes 40 s after each launch is stopped after three tries and stays stopped',
+      steps('a UI that crashes after 40 s still stops')[-2:] == [(3, True, False, ''), (3, True, False, '')],
+      steps('a UI that crashes after 40 s still stops'))
+check('launcher start and manual launch reset the budget',
+      steps('launcher start and manual launch reset')[3:] == [(0, False, True, 'launcher-start'), (1, False, True, ''), (0, False, True, 'manual-launch')],
+      steps('launcher start and manual launch reset'))
+
+commits = {c['change']: c['needsCommit'] for c in out.get('commit rule', {}).get('commits', [])}
+check('identity-only churn is not committed; provider set, Quit, launch, recovery and session changes are',
+      commits == {'identities': False, 'providers': True, 'quit': True, 'launch-request': True, 'recovery': True, 'session': True}, commits)
+
+scans = out.get('argv cache', {}).get('scans', [])
+check('argv is read once per process: 500 reads, then none for 9 scans',
+      [s['reads'] for s in scans[:10]] == [500] + [0] * 9 and all(s['namesMatch'] for s in scans), scans[:10])
+check('a reused pid with a new start time is read again; a vanished pid is dropped',
+      len(scans) == 12 and scans[10]['reads'] == 1 and scans[10]['cached'] == 499 and scans[11]['reads'] == 0 and scans[10]['namesMatch'], scans[10:])
+
+# Launcher log: append and rotate above the size limit, keeping one older file.
+state_root = OUT / 'log-state'
+r, out = run([{'name': 'log', 'kind': 'log', 'count': 60}], 'log', {'USAGETOUCHBAR_STATE_ROOT': str(state_root), 'USAGETOUCHBAR_TEST_LOG_MAX_BYTES': '4096'})
+logs = sorted((state_root / 'logs').glob('launcher.jsonl*'))
+lines = {f.name: f.read_text().splitlines() for f in logs}
+valid = all(json.loads(line)['event'] == 'test-row' for rows in lines.values() for line in rows)
+generations = [json.loads(line)['generation'] for name in ('launcher.jsonl.1', 'launcher.jsonl') for line in lines.get(name, [])]
+check('launcher log rotates at its size limit, keeps one older file, every line valid JSON, newest rows kept in order',
+      r.returncode == 0 and [f.name for f in logs] == ['launcher.jsonl', 'launcher.jsonl.1'] and valid
+      and all(f.stat().st_size <= 4096 for f in logs) and generations == sorted(generations) and generations[-1] == 59,
+      r.stderr or {k: len(v) for k, v in lines.items()})
+
+(OUT / 'lifecycle-rules-results.json').write_text(json.dumps({'checks': results}, indent=2))
+failed = [x for x in results if x['result'] != 'pass']
+print(f'lifecycle rules: {len(results) - len(failed)}/{len(results)} passed')
+for x in failed: print('FAIL', json.dumps(x)[:600])
+sys.exit(1 if failed else 0)

@@ -44,12 +44,8 @@ struct ProcessIdentity: Codable, Equatable, Hashable, Comparable {
         return lhs.executablePath < rhs.executablePath
     }
 
-    static func read(pid: pid_t, provider: String, bundleIdentifier: String?) -> ProcessIdentity? {
-        guard pid > 0 else { return nil }
-        var info = proc_bsdinfo()
-        let needed = Int32(MemoryLayout<proc_bsdinfo>.size)
-        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, needed) == needed,
-              info.pbi_uid == getuid() else { return nil }
+    static func read(pid: pid_t, provider: String, bundleIdentifier: String?, known: proc_bsdinfo? = nil) -> ProcessIdentity? {
+        guard pid > 0, let info = known ?? bsdInfo(pid), info.pbi_uid == getuid() else { return nil }
         var path = [CChar](repeating: 0, count: 4096)
         guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return nil }
         return ProcessIdentity(
@@ -60,6 +56,12 @@ struct ProcessIdentity: Codable, Equatable, Hashable, Comparable {
             startSeconds: Int64(info.pbi_start_tvsec),
             startMicroseconds: Int64(info.pbi_start_tvusec)
         )
+    }
+
+    static func bsdInfo(_ pid: pid_t) -> proc_bsdinfo? {
+        var info = proc_bsdinfo()
+        let needed = Int32(MemoryLayout<proc_bsdinfo>.size)
+        return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, needed) == needed ? info : nil
     }
 
     func isRunning() -> Bool {
@@ -143,6 +145,64 @@ struct LifecycleState: Codable, Equatable {
             recoveryAttempts: [],
             exhaustedAt: nil
         )
+    }
+
+    var budget: RecoveryBudget {
+        get { RecoveryBudget(attempts: recoveryAttempts, exhaustedAt: exhaustedAt) }
+        set { recoveryAttempts = newValue.attempts; exhaustedAt = newValue.exhaustedAt }
+    }
+
+    /// Only provider-set, Quit, launch, session and recovery changes are worth a write. The
+    /// identity list alone churns with every CLI helper start; it stays in memory and rides
+    /// along with the next real commit.
+    static func needsCommit(_ before: LifecycleState, _ after: LifecycleState) -> Bool {
+        var comparable = after
+        comparable.identities = before.identities
+        return comparable != before
+    }
+}
+
+/// The UI crash budget. Every launch the launcher makes for recovery, and every launch that
+/// fails or times out, is an attempt. Three attempts without a stable UI in between exhaust
+/// it, and an exhausted launcher starts nothing until something resets it: a UI that stays up
+/// 60 s, a launcher start, a manual launch, a released Quit, or a provider process started at
+/// least 10 minutes after the exhaustion.
+struct RecoveryBudget: Equatable {
+    static let maxAttempts = 3
+    static let stableUI: TimeInterval = 60
+    static let cooldown: TimeInterval = 600
+
+    var attempts: [TimeInterval]
+    var exhaustedAt: TimeInterval?
+
+    var canLaunch: Bool { exhaustedAt == nil && attempts.count < Self.maxAttempts }
+    var isClear: Bool { attempts.isEmpty && exhaustedAt == nil }
+
+    mutating func noteAttempt(at now: TimeInterval) { attempts.append(now) }
+
+    /// Marks the budget exhausted once its tries are spent; true when this call did it.
+    mutating func exhaustIfSpent(at now: TimeInterval) -> Bool {
+        guard exhaustedAt == nil, attempts.count >= Self.maxAttempts else { return false }
+        exhaustedAt = now
+        return true
+    }
+
+    /// True when it cleared anything.
+    mutating func reset() -> Bool {
+        guard !isClear else { return false }
+        attempts.removeAll()
+        exhaustedAt = nil
+        return true
+    }
+
+    mutating func uiStable(startedAt: TimeInterval?, running: Bool, now: TimeInterval) -> Bool {
+        guard running, let startedAt, now - startedAt >= Self.stableUI else { return false }
+        return reset()
+    }
+
+    mutating func newWork(identityStarts: [TimeInterval], now: TimeInterval) -> Bool {
+        guard let exhaustedAt, identityStarts.contains(where: { $0 >= exhaustedAt + Self.cooldown }) else { return false }
+        return reset()
     }
 }
 
@@ -311,18 +371,65 @@ enum LifecycleFiles {
         try atomicWrite(encode(record), to: LifecyclePaths.ui)
     }
 
+    static var launcherLogLimit: Int {
+        #if PROVIDER_TEST
+        if let raw = ProcessInfo.processInfo.environment["USAGETOUCHBAR_TEST_LOG_MAX_BYTES"], let value = Int(raw), value > 0 { return value }
+        #endif
+        return 512 * 1024
+    }
+
+    // A diagnostic log: one appended line per row, no fsync (the state file keeps its own).
+    // Above the size limit the file moves to launcher.jsonl.1, replacing the older copy.
     static func appendLauncherLog(event: String, generation: Int, providers: [String], detail: String = "") {
         let row: [String: Any] = ["time": Date().timeIntervalSince1970, "event": event, "generation": generation,
                                   "providers": providers.sorted(), "detail": String(detail.prefix(160))]
-        let url = LifecyclePaths.launcherLog
-        var lines = (try? String(contentsOf: url, encoding: .utf8))?.split(whereSeparator: \.isNewline).suffix(199).map(String.init) ?? []
-        guard let data = try? JSONSerialization.data(withJSONObject: row), let line = String(data: data, encoding: .utf8) else { return }
-        lines.append(line)
-        try? atomicWrite(Data((lines.suffix(200).joined(separator: "\n") + "\n").utf8), to: url)
+        guard var line = try? JSONSerialization.data(withJSONObject: row) else { return }
+        line.append(0x0A)
+        let path = LifecyclePaths.launcherLog.path
+        var info = stat()
+        if stat(path, &info) == 0, Int(info.st_size) + line.count > launcherLogLimit {
+            _ = rename(path, path + ".1")
+        }
+        var fd = open(path, O_WRONLY | O_APPEND | O_CREAT, S_IRUSR | S_IWUSR)
+        if fd < 0, errno == ENOENT, (try? ensureDirectories()) != nil {
+            fd = open(path, O_WRONLY | O_APPEND | O_CREAT, S_IRUSR | S_IWUSR)
+        }
+        guard fd >= 0 else { return }
+        defer { _ = close(fd) }
+        line.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            while offset < raw.count {
+                let written = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                if written < 0 { if errno == EINTR { continue }; return }
+                offset += written
+            }
+        }
     }
 }
 
-struct ProcessScanner {
+/// argv[0] names by process, keyed by (pid, start time): a process's launch name never changes,
+/// so each process costs one argument read for its whole life. A reused pid has a new start
+/// time and misses.
+struct LaunchNameCache {
+    private var entries: [pid_t: (start: UInt64, name: String?)] = [:]
+
+    var count: Int { entries.count }
+
+    mutating func name(pid: pid_t, start: UInt64, lookup: (pid_t) -> String?) -> String? {
+        if let entry = entries[pid], entry.start == start { return entry.name }
+        let name = lookup(pid)
+        entries[pid] = (start, name)
+        return name
+    }
+
+    mutating func prune(keeping listed: Set<pid_t>) {
+        entries = entries.filter { listed.contains($0.key) }
+    }
+}
+
+final class ProcessScanner {
+    private var names = LaunchNameCache()
     private let desktopProviders: [String: String] = {
         var map = [
             "com.anthropic.claudefordesktop": "claude",
@@ -350,12 +457,18 @@ struct ProcessScanner {
             identities[pid] = identity
         }
         let desktopPIDs = Set(identities.keys)
-        for pid in try processIDs() where !ignored.contains(pid) && identities[pid] == nil {
-            guard let name = Self.launchName(pid), cliNames.contains(name),
+        let listed = try processIDs()
+        let user = getuid()
+        for pid in listed where !ignored.contains(pid) && identities[pid] == nil {
+            // Another user's process can never become an identity, so it costs no argument read.
+            guard let info = ProcessIdentity.bsdInfo(pid), info.pbi_uid == user else { continue }
+            let start = UInt64(info.pbi_start_tvsec) * 1_000_000 + UInt64(info.pbi_start_tvusec)
+            guard let name = names.name(pid: pid, start: start, lookup: Self.launchName), cliNames.contains(name),
                   !Self.descends(pid, fromAnyOf: desktopPIDs),
-                  let identity = ProcessIdentity.read(pid: pid, provider: name, bundleIdentifier: nil) else { continue }
+                  let identity = ProcessIdentity.read(pid: pid, provider: name, bundleIdentifier: nil, known: info) else { continue }
             identities[pid] = identity
         }
+        names.prune(keeping: Set(listed))
         return identities.values.sorted()
     }
 
@@ -363,9 +476,7 @@ struct ProcessScanner {
         guard !ancestors.isEmpty else { return false }
         var current = pid
         for _ in 0..<64 {
-            var info = proc_bsdinfo()
-            let needed = Int32(MemoryLayout<proc_bsdinfo>.size)
-            guard proc_pidinfo(current, PROC_PIDTBSDINFO, 0, &info, needed) == needed else { return false }
+            guard let info = ProcessIdentity.bsdInfo(current) else { return false }
             let parent = pid_t(info.pbi_ppid)
             if ancestors.contains(parent) { return true }
             if parent <= 1 || parent == current { return false }
@@ -441,11 +552,11 @@ final class UIRuntime {
     }
 
     func consume(_ state: LifecycleState) {
-        guard state.session == session else { return }
-        let identities = state.identities.sorted()
-        guard record.observedGeneration != state.generation || record.activeIdentities != identities else { return }
+        // Identity-only churn never reaches the state file, so a new generation is the only
+        // reason to rewrite the record; the identity list is refreshed with it.
+        guard state.session == session, record.observedGeneration != state.generation else { return }
         record.observedGeneration = state.generation
-        record.activeIdentities = identities
+        record.activeIdentities = state.identities.sorted()
         try? LifecycleFiles.writeUI(record)
         LifecycleNotification.post(LifecycleNotification.uiChanged)
     }
