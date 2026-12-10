@@ -146,29 +146,9 @@ final class LifecycleLauncher: NSObject, NSApplicationDelegate {
             LifecycleFiles.appendLauncherLog(event: "recovery-budget-reset", generation: state.generation, providers: state.activeProviders, detail: "new-work-after-cooldown")
         }
 
-        if let record = uiRecord {
-            let isCurrentInstance = state.uiInstanceID == record.instanceID
-            let tokenMatches = record.launchMode == "launcher"
-                && record.launchToken != nil
-                && state.launchRequest?.token == record.launchToken
-            if !isCurrentInstance {
-                state.uiInstanceID = record.instanceID
-                state.uiProcess = record.process
-                state.uiStartedAt = record.createdAt
-                state.lastUILaunchAt = record.createdAt
-                state.launchRequest = nil
-                if record.launchMode == "manual" {
-                    state.intentionalQuit = nil
-                    _ = state.budget.reset()
-                    LifecycleFiles.appendLauncherLog(event: "manual-ui-launch", generation: state.generation, providers: state.activeProviders)
-                } else if tokenMatches {
-                    LifecycleFiles.appendLauncherLog(event: "ui-adopted", generation: state.generation, providers: state.activeProviders)
-                } else {
-                    // A stale launcher token cannot authorize an app instance; the UI classifies it as manual.
-                    state.intentionalQuit = nil
-                    LifecycleFiles.appendLauncherLog(event: "ui-adopted", generation: state.generation, providers: state.activeProviders)
-                }
-            }
+        if let record = uiRecord, state.uiInstanceID != record.instanceID {
+            let event = state.adopt(record)
+            LifecycleFiles.appendLauncherLog(event: event, generation: state.generation, providers: state.activeProviders)
         }
 
         if let request = state.launchRequest, now - request.requestedAt >= 20 {
@@ -285,6 +265,7 @@ enum LifecycleRules {
             case "budget": results.append(["name": name, "steps": budget(scenario["events"] as! [[String: Any]])])
             case "commit": results.append(["name": name, "commits": commit(scenario["changes"] as! [String])])
             case "scan-cache": results.append(["name": name, "scans": scanCache(scenario["scans"] as! [[[String: Any]]])])
+            case "adopt": results.append(["name": name, "cases": adopt(scenario["cases"] as! [[String: Any]])])
             case "native-names":
                 results.append(["name": name, "names": nativeNames(pid: pid_t(scenario["pid"] as! Int), rounds: scenario["rounds"] as! Int,
                                                                    interval: scenario["interval"] as! Double)])
@@ -332,6 +313,25 @@ enum LifecycleRules {
                           "canLaunch": budget.canLaunch, "reset": reset])
         }
         return steps
+    }
+
+    // Each case: the token the UI was started with (none for a manual open) and the launcher's
+    // pending request token (none once the 20 s request timed out), against a spent budget.
+    static func adopt(_ cases: [[String: Any]]) -> [[String: Any]] {
+        let session = AuditSessionKey(bootSessionUUID: UUID().uuidString, securitySessionID: 1, uid: getuid())
+        let process = ProcessIdentity(provider: "usage-touchbar", pid: 5151, executablePath: "/Applications/UsageTouchBar.app", bundleIdentifier: nil, startSeconds: 1_800_000_000, startMicroseconds: 1)
+        return cases.map { item in
+            var state = LifecycleState.fresh(session: session)
+            for at in [1.0, 2.0, 3.0] { state.budget.noteAttempt(at: at) }
+            _ = state.budget.exhaustIfSpent(at: 3)
+            if let pending = item["pending"] as? String { state.launchRequest = LaunchRequest(token: pending, requestedAt: 0, reason: "recovery") }
+            let launch = UIInstanceRecord.launchMode(token: item["token"] as? String)
+            let record = UIInstanceRecord(schemaVersion: 1, session: session, instanceID: UUID().uuidString, process: process, createdAt: 30,
+                                          launchMode: launch.mode, launchToken: launch.token, observedGeneration: 0, activeIdentities: [], quitIntent: nil)
+            let event = state.adopt(record)
+            return ["case": item["case"] as! String, "mode": launch.mode, "event": event, "attempts": state.budget.attempts.count,
+                    "exhausted": state.exhaustedAt != nil, "pendingCleared": state.launchRequest == nil]
+        }
     }
 
     static func commit(_ changes: [String]) -> [[String: Any]] {

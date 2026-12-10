@@ -59,6 +59,12 @@ scenarios = [
         (T, 'launch-failed'), (T + 12, 'launch-failed'), (T + 24, 'launch-failed'), (T + 30, 'launcher-start'),
         (T + 40, 'launch-failed'), (T + 50, 'manual-launch'),
     ]),
+    {'name': 'adoption', 'kind': 'adopt', 'cases': [
+        {'case': 'manual'},
+        {'case': 'launcher on time', 'token': 'a', 'pending': 'a'},
+        {'case': 'launcher late', 'token': 'a'},                    # request already timed out
+        {'case': 'launcher late, newer request pending', 'token': 'a', 'pending': 'b'},
+    ]},
     {'name': 'commit rule', 'kind': 'commit', 'changes': ['identities', 'providers', 'quit', 'launch-request', 'recovery', 'session']},
 ]
 
@@ -113,6 +119,13 @@ check('a UI that crashes 40 s after each launch is stopped after three tries and
 check('launcher start and manual launch reset the budget',
       steps('launcher start and manual launch reset')[3:] == [(0, False, True, 'launcher-start'), (1, False, True, ''), (0, False, True, 'manual-launch')],
       steps('launcher start and manual launch reset'))
+
+adoption = {c['case']: (c['mode'], c['event'], c['attempts'], c['exhausted'], c['pendingCleared']) for c in out.get('adoption', {}).get('cases', [])}
+check('only a UI opened by hand resets a spent budget; a launcher-started UI that comes up late keeps it',
+      adoption == {'manual': ('manual', 'manual-ui-launch', 0, False, True),
+                   'launcher on time': ('launcher', 'ui-adopted', 3, True, True),
+                   'launcher late': ('launcher', 'ui-adopted-late', 3, True, True),
+                   'launcher late, newer request pending': ('launcher', 'ui-adopted-late', 3, True, True)}, adoption)
 
 commits = {c['change']: c['needsCommit'] for c in out.get('commit rule', {}).get('commits', [])}
 check('identity-only churn is not committed; provider set, Quit, launch, recovery and session changes are',

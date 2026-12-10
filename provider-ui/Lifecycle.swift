@@ -89,6 +89,15 @@ struct UIInstanceRecord: Codable, Equatable {
     var observedGeneration: Int
     var activeIdentities: [ProcessIdentity]
     var quitIntent: QuitIntent?
+
+    /// The launcher hands every UI it starts a token in USAGETOUCHBAR_LAUNCH_TOKEN; a UI opened
+    /// by hand (Finder, Spotlight, `open`) never has one. The token is kept even when it no longer
+    /// matches the launcher's pending request, so a UI that came up after the request timed out
+    /// still counts as launcher-started.
+    static func launchMode(token: String?) -> (mode: String, token: String?) {
+        guard let token, !token.isEmpty else { return ("manual", nil) }
+        return ("launcher", token)
+    }
 }
 
 struct LaunchRequest: Codable, Equatable {
@@ -150,6 +159,24 @@ struct LifecycleState: Codable, Equatable {
     var budget: RecoveryBudget {
         get { RecoveryBudget(attempts: recoveryAttempts, exhaustedAt: exhaustedAt) }
         set { recoveryAttempts = newValue.attempts; exhaustedAt = newValue.exhaustedAt }
+    }
+
+    /// Takes a newly seen UI instance as the current one and returns the log event. Only a UI
+    /// opened by hand resets the crash budget; a UI the launcher started keeps it, including one
+    /// that came up after its 20 s request timed out (a slow start that then crashes must still
+    /// use up the budget instead of resetting it on every launch).
+    mutating func adopt(_ record: UIInstanceRecord) -> String {
+        let pending = launchRequest?.token
+        uiInstanceID = record.instanceID
+        uiProcess = record.process
+        uiStartedAt = record.createdAt
+        lastUILaunchAt = record.createdAt
+        launchRequest = nil
+        if record.launchMode != "manual", record.launchToken != nil, record.launchToken == pending { return "ui-adopted" }
+        intentionalQuit = nil
+        if record.launchMode != "manual" { return "ui-adopted-late" }
+        _ = budget.reset()
+        return "manual-ui-launch"
     }
 
     /// Only provider-set, Quit, launch, session and recovery changes are worth a write. The
@@ -569,15 +596,15 @@ final class UIRuntime {
         }
         let state = LifecycleFiles.readState(for: session)
         let token = ProcessInfo.processInfo.environment["USAGETOUCHBAR_LAUNCH_TOKEN"]
-        let matchedToken = state?.launchRequest?.token == token ? token : nil
+        let launch = UIInstanceRecord.launchMode(token: token)
         let record = UIInstanceRecord(
             schemaVersion: 1,
             session: session,
             instanceID: UUID().uuidString,
             process: process,
             createdAt: Date().timeIntervalSince1970,
-            launchMode: matchedToken == nil ? "manual" : "launcher",
-            launchToken: matchedToken,
+            launchMode: launch.mode,
+            launchToken: launch.token,
             observedGeneration: state?.generation ?? 0,
             activeIdentities: state?.identities ?? [],
             quitIntent: nil
