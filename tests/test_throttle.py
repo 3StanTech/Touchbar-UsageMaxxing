@@ -367,8 +367,9 @@ def fast(root):
 def s5(root):
     """S5: the real reader against a server model that refuses any request less than `gap` seconds
     after its last accepted one. Virtual time advances by the wait the reader chose; metadata aging
-    makes each wait elapse at once, so no real minutes pass. The reader's waits are measured a few
-    milliseconds after it set them, so the model allows a 0.5 s clock tolerance."""
+    makes each wait elapse at once, so no real minutes pass. A wait is the reader's next deadline
+    minus its last attempt's completion, so a slow machine does not shorten it; the model still
+    allows 0.5 s for the few milliseconds between setting that deadline and completing."""
     f = Fixture(SCRIPT, root, 's5-fixture'); trace = []; clock = 0.0; accepted_at = 0.0
     try:
         f.command('claude')  # a healthy reading at virtual time 0
@@ -376,7 +377,8 @@ def s5(root):
         def attempt(gap, number):
             nonlocal clock, accepted_at
             card = f.command('claude', only=True)['week']
-            clock += max(0.0, card['next_refresh_at'] - time.time())  # the wait the reader chose
+            completed = meta(f)['attempts'][-1]['completed_at']
+            clock += max(0.0, card['next_refresh_at'] - completed)  # the wait the reader chose
             before = meta(f)
             level, hold, probe = int(before.get('rate_limit_failures', 0)), before.get('recovery_hold', 10), before.get('recovery_probe') is True
             refuse = clock - accepted_at < gap - 0.5
