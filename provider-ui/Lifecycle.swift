@@ -425,7 +425,9 @@ enum LifecycleFiles {
             if line.first == 0x0A { line.removeFirst() }
         }
         // O_NOFOLLOW: a symlink planted at the log path is never written through.
-        let flags = O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW
+        // O_NONBLOCK: a named pipe planted at the path cannot stall the launcher; only a regular
+        // file is written (checked below).
+        let flags = O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK
         var fd = open(path, flags, S_IRUSR | S_IWUSR)
         if fd < 0, errno == ENOENT, (try? ensureDirectories()) != nil {
             fd = open(path, flags, S_IRUSR | S_IWUSR)
@@ -435,7 +437,7 @@ enum LifecycleFiles {
         // Only the launcher writes this log (it holds the launcher lock), so a row that fails
         // part-way is cut back to the last complete line.
         var opened = stat()
-        guard fstat(fd, &opened) == 0 else { return }
+        guard fstat(fd, &opened) == 0, (opened.st_mode & S_IFMT) == S_IFREG else { return }
         let complete = line.withUnsafeBytes { raw -> Bool in
             guard let base = raw.baseAddress else { return false }
             var offset = 0
@@ -450,7 +452,7 @@ enum LifecycleFiles {
     }
 
     private static func endsWithNewline(_ path: String) -> Bool {
-        let fd = open(path, O_RDONLY | O_NOFOLLOW)
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { return false }
         defer { _ = close(fd) }
         var info = stat()

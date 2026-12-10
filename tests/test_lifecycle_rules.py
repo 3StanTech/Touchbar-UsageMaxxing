@@ -85,11 +85,13 @@ scenarios.append({'name': 'argv cache without version', 'kind': 'scan-cache', 's
 # argv[0] names (pid, start time and executable name all stay the same), as `claude` does when it
 # runs its own `ugrep`. zsh, because it execs directly (python's framework stub re-execs itself).
 # The child execs only after the sampler has acknowledged its current name, so no timing is assumed.
-ACK = OUT / 'exec-ack'; ACK.mkdir(parents=True, exist_ok=True)
+import tempfile
+ACK = Path(tempfile.mkdtemp(prefix='exec-ack-', dir=OUT))   # fresh per run: stale markers would let the child race ahead
 EXEC_CHILD = OUT / 'exec-child.zsh'
 EXEC_CHILD.write_text(
     'stage=$1 ack=$2\n'
     'for i in {1..500}; do [[ -e $ack/$((stage + 1)) ]] && break; sleep 0.02; done\n'
+    '[[ -e $ack/$((stage + 1)) ]] || exit 3\n'   # never advance unacknowledged
     'if (( stage < 2 )); then names=(claude probe-done); exec -a ${names[stage+1]} /bin/zsh -f $0 $((stage + 1)) $ack; fi\n'
     'sleep 5\n')
 child = subprocess.Popen(['probe-wrapper', '-f', str(EXEC_CHILD), '0', str(ACK)], executable='/bin/zsh')
@@ -189,6 +191,14 @@ target.write_text('')
 r, log_dir = log_run('log-link', 1, lambda d: (d / 'launcher.jsonl').symlink_to(target))
 check('a symlinked launcher log is not written through',
       r.returncode == 0 and target.read_text() == '' and (log_dir / 'launcher.jsonl').is_symlink(), r.stderr or target.read_text())
+
+# A named pipe at the log path (no reader) is skipped, not waited on.
+try:
+    r, log_dir = log_run('log-fifo', 1, lambda d: os.mkfifo(d / 'launcher.jsonl'))
+    fifo_ok = r.returncode == 0
+except subprocess.TimeoutExpired:
+    fifo_ok = False
+check('a named pipe at the log path never stalls the launcher', fifo_ok)
 
 # A torn tail that leaves exactly one row of room still respects the cap: the closing newline
 # counts, so the log rotates instead of going one byte over.
