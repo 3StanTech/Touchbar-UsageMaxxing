@@ -1,20 +1,19 @@
 # Touchbar UsageMaxxing
 
-A macOS menu-bar accessory that keeps Claude, Codex, and Grok plan usage on the MacBook Pro Touch Bar. Claude and Codex show both windows, and Grok shows its weekly allowance.
+A macOS menu-bar accessory that keeps Claude, Codex, and Grok plan usage on the MacBook Pro Touch Bar as three meter tiles. Claude and Codex show both windows, and Grok shows its weekly allowance.
 
-Earlier two-provider layout:
-
-![The Touch Bar strip: Claude at 51% of its 5-hour window (51m left) and 30% weekly; Codex at 27% (1h 10m left) and 17% weekly, resetting Wed 4:22pm](docs/touchbar-strip.png)
+![The Touch Bar strip as three tiles: Claude at 51% of its 5-hour window with 59m left and 30% weekly; Codex at 27% with 59m left and 17% weekly; Grok at 18% weekly](docs/touchbar-strip.png)
 
 ## What it shows
 
-- **5-hour window:** five thin segments (20% each), percent, and time until reset.
-- **Weekly window:** a pill with a white **pace tick** marking how much of the week has passed. Fill past the tick means you are spending faster than the week. The Grok reset time appears in the Usage menu.
-- **Colors** come from the reader: green under 50%, yellow 50–79%, red 80% and over. Fresh Claude and Codex readings at 100% with a known reset show `Limit` and the reset time. Grok keeps its weekly percentage and meter.
-- **Freshness:** each stale meter keeps its last percentage, dims, and shows its own age, such as `↻ 12m`. The Usage menu explains missing or expired windows, reader credential failures, and retry timing.
-- **Tap the strip** to refresh or join a reading already in progress. The feedback line finishes green when all required readings are fresh and amber when one is still stale or deferred. A Grok CLI that is closed does not affect feedback while its sign-in is missing or expired. The Control Strip button (a two-bar glyph of Claude and Codex weekly windows) brings the strip back.
+- **Tiles:** Claude and Codex each get two fifths of the strip and Grok one fifth (243.5, 243.5 and 122 points on a 621-point Touch Bar). A tile's background fills with its weekly usage, with a brighter rail along the bottom, and a pair of white **pace notches** marks how much of the week has passed. Fill past the notches means you are spending faster than the week.
+- **Inside a tile:** the 5-hour window as five thin segments (20% each), its percent and time until reset; then `7D` and the weekly percent. Grok keeps one decimal (its page shows the exact value). When a tile runs short of room it drops `7D` first, then shows one `↻` for two stale windows (and Grok a whole percent, so its name stays), and finally drops the 5-hour segments.
+- **Colors** come from the reader: green under 50%, yellow 50–79%, red 80% and over. Fresh Claude and Codex readings at 100% with a known reset show `Limit` and the reset time (the weekly one as its day when space is short).
+- **Freshness:** each stale meter keeps its last percentage, dims, and shows an amber `↻`; its age, such as `↻ 12m`, is on the Codex and Grok pages and in the Usage menu. The tile says `Loading` while its first reading runs and `↻` while it waits to retry with nothing to show; Grok shows `7D —` after its weekly reset until the next reading. The Usage menu explains missing or expired windows, reader credential failures, and retry timing.
+- **Tap Claude** to refresh all three, or join a reading already in progress. The tiles brighten for a moment; once all three readings have landed (at most 1.5 seconds), the rings sweep Claude, Codex, Grok: green when the reading is fresh, amber when the refresh failed, the server asked to wait, or the reading it kept is past its freshness target. A Grok CLI that is closed does not turn Grok's ring amber while its sign-in is missing or expired. **Refresh now** in the Usage menu rings the tiles the same way.
+- **Tap Codex or Grok** to open its page: the tile grows to fill the strip and quietly refreshes that provider. The Codex page shows both reset times. The Grok page shows the weekly total with Grok Bot's share inside the fill (light blue), the other products that used some of the allowance (rows that do not fit are counted as `+N`), and the reset time; it says "Bot share unavailable" when the reader has no product data for this week, and shows a stale share dimmed with its age. A page returns to the tiles after 6 seconds, or at once on a tap. With Reduce Motion on, pages switch without animating, rings show for a moment without fading, and the page's return countdown steps once a second.
+- **Control Strip button** (a two-bar glyph of Claude and Codex weekly windows) brings the strip back.
 - **Claude and Codex notifications** (optional): a banner at 90% of the 5-hour window or 98% of the weekly window, and a "monitoring delayed" banner when a provider near its limit has gone three minutes without fresh data. Limit warnings require a fresh reading tied to the current account and reset window. App logs record acquisition, scheduling, and any delivery time reported by macOS.
-
 The strip appears automatically while a Claude or Codex desktop app, or a Claude, Codex or Grok CLI, is running and steps aside when they close. With nothing running the app stays in the menu bar but stops reading usage until work starts again (Show and Refresh still work), then reads all providers. After a native Touch Bar popup (brightness, volume) the strip does not come back by itself; tap the Control Strip button or choose Show in the menu.
 
 ## Requirements
@@ -35,7 +34,7 @@ cd Touchbar-UsageMaxxing
 
 **Quit** closes the app and keeps it closed while the sessions already open keep running, across wake and launcher restarts. A newly started desktop app or CLI session opens it again, as does opening `UsageTouchBar.app` yourself (Finder, Spotlight or `open`). To clear the strip for a moment without quitting, use **Hide Touch Bar overlay** from the `Usage` menu. To get banners, click the notifications item in the same menu; if notifications were declined earlier, it opens System Settings → Notifications.
 
-Logs: `~/Library/Logs/UsageTouchBar/events.json` (last 200 app events) and `launcher.jsonl` beside it. State: `~/Library/Application Support/UsageTouchBar/`.
+Logs: `~/Library/Logs/UsageTouchBar/events.jsonl` (app events, one JSON object per line, appended; about 1 MB plus one older file, `events.jsonl.1`) and `launcher.jsonl` beside it. A cache re-read is logged only when it changed what the strip (or an open page) shows, with a count of the quiet ones since. Older versions wrote `events.json`, which is left in place and no longer written. State: `~/Library/Application Support/UsageTouchBar/`.
 
 ## Sign-in and privacy
 

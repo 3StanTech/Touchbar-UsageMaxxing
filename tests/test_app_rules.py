@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """App rules through the real built verification executable (no Touch Bar or GUI needed):
-limit-notification eligibility and its restart ledger, monitoring-gap warnings, and the
-Touch Bar health label and menu line for each reader state.
+limit-notification eligibility and its restart ledger, monitoring-gap warnings, the
+Touch Bar health label and menu line for each reader state, the meter tiles and provider
+pages for each strip state, tile taps and pages in the running app, recovering-Claude taps,
+and the JSONL app log.
 
 Run: USAGE_TEST_ROOT=<dir> python3 test_app_rules.py --app <verification .app under root> --out <dir under root>
 """
@@ -205,6 +207,23 @@ for (name, _, ages, text), row in zip(labels, rows or [{}] * len(labels)):
 check('provider fallback when both windows are unavailable', rows is not None and rows[-1]['empty'] == '↻', rows[-1] if rows else None)
 
 
+def read_events(path):
+    """The app log, one JSON object per line, the older rotated file first; a line still being
+    written is skipped, and a file the app renames away mid-read counts as empty for this poll."""
+    rows = []
+    for part in (path.with_name(path.name + ".1"), path):
+        try:
+            text = part.read_text()
+        except FileNotFoundError:
+            continue
+        for line in text.splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                pass
+    return rows
+
+
 def grok_overview(*, signed_in=True, grok_active=True, expired=False):
     tag = ("grok-overview" if signed_in else "grok-unsigned") if not expired else "grok-expired"
     tag += "" if signed_in and not expired else f"-{'active' if grok_active else 'idle'}"
@@ -241,11 +260,11 @@ def grok_overview(*, signed_in=True, grok_active=True, expired=False):
         with subprocess.Popen([str(EXE)], env=env, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE) as app:
             try:
                 deadline = time.monotonic() + 8
-                path = state / "events.json"
+                path = state / "events.jsonl"
                 events = []
                 while time.monotonic() < deadline and app.poll() is None:
                     if path.is_file():
-                        events = json.loads(path.read_text())
+                        events = read_events(path)
                         # The tap can settle on Grok's result just before Grok's own completion row lands.
                         tap = next((i for i, row in enumerate(events) if row["event"] == "tap"), len(events))
                         if any(row["event"] == "tap-feedback" for row in events) and any(
@@ -315,6 +334,424 @@ grok_overview(signed_in=False)
 grok_overview(signed_in=False, grok_active=False)
 grok_overview(expired=True)
 grok_overview(expired=True, grok_active=False)
+
+# Meter tiles and provider pages: what each strip state shows, through the shipping parser and builders.
+NNBSP = ' '
+# A stale tile shows a bare ↻ (minutes are on the pages and in the menu); a stale Grok keeps its name.
+GROK_STALE_KEEPS_NAME = True
+
+
+def window(pct, age=10, fresh=True, reset=None, **extra):
+    row = {'pct': pct, 'end': '', 'color': '48,209,88', 'fetched_at': now - age, 'observed_at': now - age,
+           'freshness_basis': 'api_acquisition', 'is_fresh': fresh}
+    if reset is not None:
+        row['resets_at'] = reset
+    row.update(extra)
+    return row
+
+
+def tcard(name, five=None, week=None, **extra):
+    row = {'name': name, 'five_hour': five or {}, 'seven_day': week or {}, 'fetched_at': now - 10,
+           'poll_interval_seconds': 60, 'next_refresh_at': now + 50, 'diagnostics': {}}
+    row.update(extra)
+    return row
+
+
+WEEK_RESET = now + 4 * 86400 + 3600
+typical = {
+    'week': tcard('Claude', window(51, reset=now + 51 * 60 + 30), window(30, reset=WEEK_RESET)),
+    'codex': tcard('Codex', window(27, reset=now + 70 * 60 + 30), window(17, reset=WEEK_RESET + 7200)),
+    'grok': tcard('Grok', week=window(18, reset=WEEK_RESET + 600)),
+}
+
+
+def variant(**cards):
+    return dict(typical, **cards)
+
+
+def products(rows, bot, age=10, fresh=True):
+    return {'rows': [{'product': n, 'percent': p} for n, p in rows], 'bot_percent': bot, 'fetched_at': now - age, 'is_fresh': fresh}
+
+
+def grok_with(products_card, pct=18, age=10, fresh=True):
+    return tcard('Grok', week=window(pct, age=age, fresh=fresh, reset=WEEK_RESET + 600), products=products_card)
+
+
+strip_cases = {
+    'typical': typical,
+    'claude five-hour limit': variant(week=tcard('Claude', window(100, reset=now + 71 * 60 + 30), window(84, reset=WEEK_RESET))),
+    'claude weekly limit': variant(week=tcard('Claude', window(64, reset=now + 51 * 60 + 30), window(100, reset=WEEK_RESET))),
+    'codex weekly stale 12 min': variant(codex=tcard('Codex', window(63, reset=now + 125 * 60 + 30), window(47, age=720, fresh=False, reset=WEEK_RESET))),
+    'starting up': variant(week=dict(tcard('Claude'), loading=True), codex=tcard('Codex'), grok=tcard('Grok', week=window(18, reset=now - 60))),
+    'grok exact decimal': variant(grok=tcard('Grok', week=window(72.5, reset=WEEK_RESET))),
+    'grok long decimal': variant(grok=tcard('Grok', week=window(72.12345678, reset=WEEK_RESET))),
+    # The reader's first card after Grok's weekly reset: percentage and reset cleared, `expired` set.
+    'grok reset by the reader': variant(grok=tcard('Grok', week={'pct': None, 'end': '', 'expired': True, 'fetched_at': now - 10,
+                                                                 'observed_at': now - 10, 'freshness_basis': 'api_acquisition', 'is_fresh': False})),
+    'codex both stale 12 min': variant(codex=tcard('Codex', window(63, age=720, fresh=False, reset=now + 3600), window(47, age=720, fresh=False, reset=WEEK_RESET))),
+    'worst case: limits, Codex hours stale, Grok full': variant(
+        week=tcard('Claude', window(100, reset=now + 299 * 60 + 30), window(100, reset=now + 6 * 86400 + 3 * 3600)),
+        codex=tcard('Codex', window(63, age=82800, fresh=False, reset=now + 3600), window(47, age=79200, fresh=False, reset=WEEK_RESET)),
+        grok=tcard('Grok', week=window(100, reset=WEEK_RESET))),
+    'worst case: all three stale': variant(
+        week=tcard('Claude', window(100, age=2280, fresh=False, reset=now + 3600), window(100, age=7200, fresh=False, reset=WEEK_RESET)),
+        codex=tcard('Codex', window(63, age=2280, fresh=False, reset=now + 3600), window(47, age=82800, fresh=False, reset=WEEK_RESET)),
+        grok=tcard('Grok', week=window(72.5, age=1500, fresh=False, reset=WEEK_RESET))),
+}
+page_cases = {
+    'codex page': ('codex', typical),
+    'grok page with Grok Bot': ('grok', variant(grok=grok_with(products([('GrokBot', 1.0), ('GrokBuild', 3.0)], 1.0)))),
+    'grok page without a Grok Bot row': ('grok', variant(grok=grok_with(products([('GrokBuild', 3.0)], 0.0)))),
+    'grok page with no products': ('grok', variant(grok=grok_with(products([], 0.0)))),
+    'grok page stale': ('grok', variant(grok=grok_with(products([('GrokBot', 1.0), ('GrokBuild', 3.0)], 1.0, age=1500, fresh=False), age=1500, fresh=False))),
+    'grok page unavailable': ('grok', variant(grok=grok_with(None))),
+    'grok page malformed products': ('grok', variant(grok=grok_with({'rows': [], 'bot_percent': '1', 'fetched_at': now, 'is_fresh': True}))),
+    'grok page hides 0% products': ('grok', variant(grok=grok_with(products([('GrokBot', 2.0), ('GrokBuild', 0.0), ('GrokImagine', 4.0)], 2.0)))),
+    # A long name that cannot fit gives way alone; the shorter rows after it stay, and `+1` says so.
+    'grok page too many products': ('grok', variant(grok=grok_with(products(
+        [('GrokBot', 1.0), ('Grok' + 'VeryLongExperimentalProductName' * 3, 2.0), ('GrokBuild', 3.0)], 1.0), pct=18))),
+    # Many rows of mixed lengths across the +9 / +10 boundary: the layout settles, and the count matches.
+    'grok page with many products': ('grok', variant(grok=grok_with(products(
+        [('GrokBot', 1.0)] + [(f'Grok{"Wide" * (6 if i % 2 else 1)}{i}', 0.5) for i in range(14)], 1.0), pct=18))),
+    # The reader called the share fresh, but it is past its freshness target by the clock now.
+    'grok page share aged out': ('grok', variant(grok=grok_with(products([('GrokBot', 1.0), ('GrokBuild', 3.0)], 1.0, age=200), age=200))),
+    'grok page after the reader reset it': ('grok', variant(grok=strip_cases['grok reset by the reader']['grok'])),
+}
+# The lower rungs of the fit ladder, on a narrower strip.
+both_stale = variant(codex=tcard('Codex', window(100, age=720, fresh=False, reset=now + 3600), window(100, age=720, fresh=False, reset=WEEK_RESET)))
+narrow_cases = {'codex one shared ↻ at 520 pt': (520, both_stale), 'codex segments dropped at 480 pt': (480, both_stale)}
+model_input = [{'case': n, 'now': now, 'width': 621, 'cards': c} for n, c in strip_cases.items()]
+model_input += [{'case': n, 'now': now, 'width': w, 'cards': c} for n, (w, c) in narrow_cases.items()]
+model_input += [{'case': n, 'now': now, 'width': 621, 'cards': c, 'page': key} for n, (key, c) in page_cases.items()]
+r, models = run('strip-model', {'cases': model_input}, 'strip-model')
+models = {row['case']: row for row in models or []}
+check('strip model: one result per case', len(models) == len(model_input), r.stderr or sorted(models))
+
+
+def tiles(name):
+    return {t['key']: t for t in models.get(name, {}).get('tiles', [])}
+
+
+def text(parts):
+    """What a group reads as, segments aside, with ordinary spacing folded; NNBSP is kept."""
+    return re.sub(' +', ' ', ''.join(p for p in parts if p != '[segments]')).strip()
+
+
+def marker_tones(tile, side):
+    """The tone of each part that draws ↻, whatever the parts around it."""
+    return [tone for part, tone in zip(tile[side], tile[side + '_tones']) if '↻' in part]
+
+
+def segments(parts):
+    return '[segments]' in parts
+
+
+def clock(stamp):
+    lt = time.localtime(stamp)
+    return f"{time.strftime('%I:%M', lt).lstrip('0')}{'am' if lt.tm_hour < 12 else 'pm'}"
+
+
+t = tiles('typical')
+check('tiles: fixed widths 243.5/243.5/122 with 6-point gaps at 621 pt, full height',
+      [(t[k]['x'], t[k]['y'], t[k]['width'], t[k]['height']) for k in ('claude', 'codex', 'grok')]
+      == [(0, 0, 243.5, 30), (249.5, 0, 243.5, 30), (499, 0, 122, 30)] if t else False, t)
+check('tiles: typical day fits at level 0 with names, 5H segments, countdown and 7D',
+      t != {} and all(x['level'] == 0 and x['name_shown'] and x['fits'] for x in t.values())
+      and [t[k]['name'] for k in ('claude', 'codex', 'grok')] == ['Claude', 'Codex', 'Grok']
+      and segments(t['claude']['left']) and text(t['claude']['left']) == '51% 51m' and text(t['claude']['right']) == '7D 30%'
+      and segments(t['codex']['left']) and text(t['codex']['left']) == '27% 1h 10m' and text(t['grok']['right']) == '7D 18%'
+      and t['grok']['left'] == [] and abs(t['claude']['fill'] - 0.30) < 1e-9
+      and abs(t['claude']['notch'] - (1 - (WEEK_RESET - now) / (7 * 86400))) < 1e-6, t)
+t = tiles('claude five-hour limit')
+check('tiles: a five-hour limit shows Limit and its countdown', t != {} and text(t['claude']['left']) == 'Limit 1h 11m' and t['claude']['fits'], t.get('claude'))
+t = tiles('claude weekly limit')
+day = time.strftime('%a', time.localtime(WEEK_RESET))
+check('tiles: a weekly limit shows Limit and its reset day (fit level 1)',
+      t != {} and text(t['claude']['right']) == 'Limit ' + day and t['claude']['level'] == 1 and t['claude']['fits'], t.get('claude'))
+t = tiles('codex weekly stale 12 min')
+check('tiles: a stale weekly reading dims and shows a bare amber ↻',
+      t != {} and t['codex']['stale'] and t['codex']['level'] == 0 and text(t['codex']['right']) == '7D 47% ↻'
+      and marker_tones(t['codex'], 'right') == ['amber'] and 'usage~' in t['codex']['right_tones'] and t['codex']['fits'], t.get('codex'))
+t = tiles('codex both stale 12 min')
+check('tiles: each stale window shows its own ↻, with no minutes, while it fits',
+      t != {} and t['codex']['level'] == 0 and text(t['codex']['left']) == '63% ↻' and text(t['codex']['right']) == '7D 47% ↻'
+      and marker_tones(t['codex'], 'left') == marker_tones(t['codex'], 'right') == ['amber'] and t['codex']['fits'], t.get('codex'))
+t = tiles('starting up')
+check('tiles: Loading (dim), retry (amber) and Grok after its reset (7D —, no fill)',
+      t != {} and t['claude']['empty'] == 'Loading' and t['claude']['empty_tone'] == 'dim'
+      and t['codex']['empty'] == '↻' and t['codex']['empty_tone'] == 'amber'
+      and text(t['grok']['right']) == '7D —' and t['grok']['fill'] is None and t['grok']['notch'] is None, t)
+t = tiles('grok reset by the reader')
+check("tiles: the reader's post-reset Grok card shows 7D — with no fill, not a retry",
+      t != {} and t['grok']['empty'] is None and text(t['grok']['right']) == '7D —'
+      and t['grok']['fill'] is None and t['grok']['notch'] is None, t.get('grok'))
+t = tiles('grok exact decimal')
+check('tiles: Grok keeps its exact decimal', t != {} and t['grok']['right'] == ['72.5%'] and t['grok']['level'] == 1 and t['grok']['name_shown'], t.get('grok'))
+t = tiles('grok long decimal')
+check('tiles: a longer Grok decimal is cut to one place on the tile and fits', t != {} and t['grok']['right'] == ['72.1%'] and t['grok']['fits'], t.get('grok'))
+t = tiles('codex one shared ↻ at 520 pt')
+check('tiles: two stale windows show one ↻, on the right (level 2)',
+      t != {} and t['codex']['level'] == 2 and t['codex']['fits'] and segments(t['codex']['left'])
+      and '↻' not in text(t['codex']['left']) and text(t['codex']['right']) == '100% ↻', t.get('codex'))
+t = tiles('codex segments dropped at 480 pt')
+check('tiles: still short of room, the 5-hour segments go (level 3)',
+      t != {} and t['codex']['level'] == 3 and t['codex']['fits'] and not segments(t['codex']['left'])
+      and text(t['codex']['left']) == '100%' and text(t['codex']['right']) == '100% ↻', t.get('codex'))
+t = tiles('worst case: limits, Codex hours stale, Grok full')
+check('tiles: worst case fits by level 4 with every name shown',
+      t != {} and all(x['fits'] and x['name_shown'] and x['level'] <= 4 for x in t.values()), t)
+t = tiles('worst case: all three stale')
+check('tiles: all-stale worst case fits; Claude and Codex keep their names',
+      t != {} and all(x['fits'] and x['level'] <= 4 for x in t.values())
+      and t['claude']['name_shown'] and t['codex']['name_shown'] and t['grok']['name_shown'] == GROK_STALE_KEEPS_NAME
+      and text(t['grok']['right']) == '73% ↻' and t['grok']['level'] == 2, t)
+
+
+def page(name):
+    return models.get(name, {}).get('page', {})
+
+
+codex_card = typical['codex']
+p = page('codex page')
+check('Codex page shows both resets at the fixture times',
+      p != {} and 'resets ' + clock(codex_card['five_hour']['resets_at']) in p['texts'] and '(1h 10m)' in p['texts']
+      and p['texts'][-1] == 'resets ' + time.strftime('%a %b ', time.localtime(codex_card['seven_day']['resets_at']))
+      + str(time.localtime(codex_card['seven_day']['resets_at']).tm_mday) + ', ' + clock(codex_card['seven_day']['resets_at'])
+      and p['bar'] == 17 and p['bar_width'] > 60, p)
+p = page('grok page with Grok Bot')
+check('Grok page: fresh Grok Bot share inside the fill and other products after it',
+      p != {} and 'Grok Bot 1%' in p['texts'] and '  ·  Build 3%' in p['texts'] and p['bot'] == 1.0 and p['bar'] == 18
+      and not p['bot_dim'] and p['texts'][-1].startswith('resets '), p)
+p = page('grok page without a Grok Bot row')
+check('Grok page: a fresh response without a Grok Bot row means 0%',
+      p != {} and 'Grok Bot 0%' in p['texts'] and '  ·  Build 3%' in p['texts'] and p['bot'] == 0, p)
+p = page('grok page with no products')
+check('Grok page: an empty product list shows Grok Bot 0% and nothing else',
+      p != {} and 'Grok Bot 0%' in p['texts'] and not any('·' in x for x in p['texts']), p)
+p = page('grok page stale')
+check('Grok page: a stale share stays, dimmed, with its age',
+      p != {} and 'Grok Bot 1%' in p['texts'] and any(x.replace(NNBSP, ' ').strip() == '↻ 25m' for x in p['after'])
+      and 'bot~' in p['after_tones'] and p['bar_dim'] and p['bot_dim'], p)
+p = page('grok page share aged out')
+check('Grok page: a share past its freshness target by the clock dims with its age, like the total',
+      p != {} and 'bot~' in p['after_tones'] and p['bot_dim'] and p['bar_dim']
+      and any(x.replace(NNBSP, ' ').strip() == '↻ 3m' for x in p['after']), p)
+p = page('grok page too many products')
+check('Grok page: a product row that cannot fit gives way alone and is counted',
+      p != {} and '  ·  Build 3%' in p['texts'] and '  +1' in p['texts'] and p['hidden_products'] == 1
+      and not any('VeryLong' in x for x in p['texts']) and p['bar_width'] >= 60, p)
+p = page('grok page with many products')
+shown = [x for x in p.get('texts', []) if x.startswith('  ·  ')]
+check('Grok page: many product rows settle with a +N that counts exactly the hidden ones',
+      p != {} and p['hidden_products'] >= 1 and f"  +{p['hidden_products']}" in p['texts']
+      and len(shown) + p['hidden_products'] == 14 and p['bar_width'] >= 24, p)
+p = page('grok page after the reader reset it')
+check("Grok page: the reader's post-reset card shows — with no bar or share",
+      p != {} and p['texts'][0] == '—' and p['bar'] is None and p['bot'] is None, p)
+p = page('grok page unavailable')
+check('Grok page: no product data shows "Bot share unavailable"',
+      p != {} and 'Bot share unavailable' in p['texts'] and p['bot'] is None and not any('Grok Bot' in x for x in p['texts']), p)
+p = page('grok page malformed products')
+check('Grok page: malformed product data reads as unavailable', p != {} and 'Bot share unavailable' in p['texts'], p)
+p = page('grok page hides 0% products')
+check('Grok page: products at 0% are hidden, names lose only their Grok prefix',
+      p != {} and '  ·  Imagine 4%' in p['texts'] and not any('Build' in x for x in p['texts']), p)
+
+
+def launch(tag, plan, until, *, timeout=20, extra_env=None, prepare=None):
+    """Runs the verification app on a fixture until `until(events)` holds; returns (fixture, state, events)."""
+    fixture = Fixture(guard(APP.parent / "reader/statusline.sh"), OUT, tag)
+    state = fixture.root / "state"
+    state.mkdir()
+    activity = fixture.root / "activity.json"
+    activity.write_text(json.dumps(plan))
+    if prepare:
+        prepare(fixture)
+    env = os.environ | {"USAGE_TEST_STATE": str(state), "USAGE_TEST_ACTIVITY": str(activity),
+                        "USAGE_TEST_CONFIG": str(fixture.config), "USAGE_TEST_READER": str(fixture.script)} | (extra_env or {})
+    events = []
+    try:
+        with subprocess.Popen([str(EXE)], env=env, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE) as app:
+            try:
+                deadline = time.monotonic() + timeout
+                # A scenario that does work in `until` keeps it inside this deadline.
+                fixture.deadline = deadline
+                while time.monotonic() < deadline and app.poll() is None:
+                    events = read_events(state / "events.jsonl")
+                    if until(events, fixture):
+                        break
+                    time.sleep(0.05)
+                time.sleep(0.2)
+                events = read_events(state / "events.jsonl")
+            finally:
+                if app.poll() is None:
+                    app.terminate()
+                app.communicate(timeout=5)
+    finally:
+        fixture.close()
+    return fixture, state, events
+
+
+# Tile taps and pages in the running app.
+def seed_tiles(fixture):
+    fixture.rows.update(claude=(51, 30), codex=(27, 17), grok=(None, 18))
+
+
+# Each gesture follows the logged event it depends on, so a slow Mac delays the sequence instead of breaking it.
+def after(event, seconds, action, provider=None, detail=None):
+    return {"on": {"event": event, **({"provider": provider} if provider else {}), **({"detail": detail} if detail else {})},
+            "after": seconds, **action}
+
+
+_, state, events = launch("tiles-pages", [
+    {"after": 0.01, "providers": ["claude", "codex", "grok"]},
+    {"after": 2.2, "tapAt": 100},
+    after("tap-feedback", 0.6, {"snapshot": "tiles-overview"}),
+    after("snapshot", 0.1, {"tapAt": 360}, detail="tiles-overview"),
+    after("page-open", 0.7, {"snapshot": "page-codex"}, provider="codex"),
+    after("page-close", 0.6, {"tapAt": 560}, provider="codex"),
+    after("page-open", 0.7, {"snapshot": "page-grok"}, provider="grok"),
+    after("snapshot", 0.1, {"tapAt": 300}, detail="page-grok"),
+    after("page-close", 0.7, {"snapshot": "after-page"}, provider="grok"),
+], lambda rows, _: any(r["event"] == "snapshot" and r["detail"].startswith("after-page ") for r in rows), timeout=30, prepare=seed_tiles)
+
+
+def index(rows, event, provider=None, detail=None, start=0):
+    return next((i for i, r in enumerate(rows) if i >= start and r["event"] == event
+                 and (provider is None or r["provider"] == provider)
+                 and (detail is None or r["detail"] == detail or r["detail"].startswith(detail + " "))), None)
+
+
+tap = index(events, "tap")
+codex_open = index(events, "page-open", "codex")
+codex_close = index(events, "page-close", "codex")
+grok_open = index(events, "page-open", "grok")
+grok_close = index(events, "page-close", "grok")
+ok = None not in (tap, codex_open, codex_close, grok_open, grok_close)
+claude_tap = events[tap:codex_open] if ok else []
+check("Claude tile tap refreshes all three providers and settles once",
+      ok and {r["provider"] for r in claude_tap if r["event"] == "refresh-start" and r["detail"] == "manual"} == {"claude", "codex", "grok"}
+      and sum(r["event"] == "tap-feedback" for r in claude_tap) == 1 and sum(r["event"] == "tap" for r in events) == 1,
+      [(r["event"], r["provider"], r["detail"]) for r in claude_tap])
+rings = [r for r in claude_tap if r["event"] == "ring"]
+check("a Claude tap rings Claude, Codex, Grok as one sweep, 60 ms apart, once all three settle",
+      ok and [r["provider"] for r in rings] == ["claude", "codex", "grok"]
+      and all(0.04 <= b["uptime"] - a["uptime"] <= 0.12 for a, b in zip(rings, rings[1:]))
+      and rings[0]["uptime"] >= max(r["uptime"] for r in claude_tap if r["event"] == "tap-feedback") - 0.01,
+      [(r["provider"], round(r["uptime"] - rings[0]["uptime"], 3)) for r in rings] if rings else claude_tap)
+codex_page = events[codex_open:codex_close] if ok else []
+check("Codex tile tap opens its page and refreshes only Codex",
+      ok and events[codex_open]["detail"] == "tap"
+      and {r["provider"] for r in codex_page if r["event"] == "refresh-start"} == {"codex"}
+      and all(r["detail"] == "manual" for r in codex_page if r["event"] == "refresh-start"),
+      [(r["event"], r["provider"], r["detail"]) for r in codex_page])
+check("Codex page returns after 6 s on its own (monotonic clock)",
+      ok and events[codex_close]["detail"] == "timeout" and 5.95 <= events[codex_close]["uptime"] - events[codex_open]["uptime"] <= 6.5,
+      events[codex_close] if ok else events)
+check("a tap on the open Grok page returns at once",
+      ok and events[grok_close]["detail"] == "tap" and events[grok_close]["uptime"] - events[grok_open]["uptime"] < 2,
+      events[grok_close] if ok else events)
+shots = {r["detail"].split(" ")[0]: (i, r["detail"]) for i, r in enumerate(events) if r["event"] == "snapshot"}
+check("each snapshot shows what was on screen when it was taken",
+      ok and all((state / f"{n}.png").is_file() for n in ("tiles-overview", "page-codex", "page-grok", "after-page"))
+      and shots.get("tiles-overview", (0, ""))[1].endswith(" shows=strip") and shots.get("after-page", (0, ""))[1].endswith(" shows=strip")
+      and shots.get("page-codex", (0, ""))[1].endswith(" shows=page:codex") and codex_open < shots["page-codex"][0] < codex_close
+      and shots.get("page-grok", (0, ""))[1].endswith(" shows=page:grok") and grok_open < shots["page-grok"][0] < grok_close,
+      {"shots": shots, "files": sorted(x.name for x in state.glob("*.png"))})
+
+
+# A tap while the reader's manual floor holds settles fresh when the readings are still fresh.
+def recovering_claude(old_window):
+    def prepare(fixture):
+        fixture.rows.update(claude=(40, 20), codex=(12, 40), grok=(None, 10))
+        # One success, then a failed manual request: Claude recovers with a 60 s manual floor.
+        fixture.sequence["claude"] = [{}, {"status": 503, "retry": None}]
+        fixture.command("claude")
+        fixture.command("claude", "manual")
+        fixture.command("codex", "manual")
+        fixture.command("grok", "manual")
+        if old_window:
+            # Only the 5-hour reading is older than the poll interval; the weekly one stays fresh, so
+            # a rule that took any fresh window would wrongly settle this tap green.
+            path = fixture.cache / "statusline-claude-weekly.json"
+            data = json.loads(path.read_text())
+            data["five_hour_fetched_at"] = time.time() - 120
+            path.write_text(json.dumps(data))
+    fixture, _, events = launch("recovering-claude-" + ("old" if old_window else "fresh"), [
+        {"after": 0.01, "providers": []},
+        {"after": 1.2, "tap": True},
+    ], lambda rows, _: any(r["event"] == "tap-feedback" for r in rows), prepare=prepare)
+    feedback = [r["detail"] for r in events if r["event"] == "tap-feedback"]
+    deferred = [r["detail"] for r in events if r["event"] == "refresh-deferred" and r["provider"] == "claude"]
+    floor = deferred != [] and deferred[0].startswith("manual_floor ") and fixture.count["claude"] == 2
+    if old_window:
+        check("recovering Claude tapped with one window older than its poll interval stays amber",
+              floor and len(feedback) == 1 and feedback[0].startswith("stale ") and "claude=manual_floor" in feedback[0],
+              {"feedback": feedback, "deferred": deferred, "requests": fixture.count["claude"]})
+    else:
+        check("recovering Claude tapped within the manual floor with fresh readings settles fresh",
+              floor and feedback == ["fresh"], {"feedback": feedback, "deferred": deferred, "requests": fixture.count["claude"]})
+
+
+recovering_claude(False)
+recovering_claude(True)
+
+
+# App log: cache re-reads are logged only when what is shown changed; the file rotates by size.
+def change_only(fixture):
+    fixture.command("all")
+
+
+steps = []
+log_writes = iter([(12, 55), (12, 55), (12, 70)])
+pending = {}
+
+
+def drive_log(rows, fixture):
+    """One fixture write per poll, each after the app acknowledged a re-read that began after the
+    previous write landed on disk; the scenario deadline bounds every wait."""
+    if not any(r["event"] == "cache-render" for r in rows):
+        return False
+    if "written" in pending:
+        reads = [r for r in rows if r["event"] == "cache-read" and float(r["detail"].split("=")[1]) >= pending["written"]]
+        if not reads:
+            return False
+        steps.append(len([r for r in rows if r["event"] == "cache-observed"]))
+        del pending["written"]
+    codex = next(log_writes, None)
+    if codex is None:
+        return True
+    fixture.rows["codex"] = codex
+    fixture.advance("codex", age=0)
+    # The write runs inside the scenario's deadline, not the fixture's longer default; with
+    # under a second left the scenario stops and its check fails on the missing steps.
+    left = fixture.deadline - time.monotonic()
+    if left < 1:
+        return True
+    r = subprocess.run(fixture.args("codex", "manual"), input="{}", capture_output=True, text=True, timeout=left)
+    assert r.returncode == 0, r.stderr
+    # When the cache last changed on disk: the re-read that sees this write starts after it.
+    pending["written"] = max(f.stat().st_mtime for f in fixture.cache.iterdir() if f.is_file())
+    return False
+
+
+_, state, events = launch("app-log", [{"after": 0.01, "providers": []}], drive_log, timeout=30, prepare=change_only)
+observed = [r["detail"] for r in events if r["event"] == "cache-observed"]
+check("cache re-reads are logged only when the strip changed, with the quiet ones counted",
+      steps == [1, 1, 2] and len(observed) == 2 and all(re.fullmatch(r"skipped=\d+", d) for d in observed)
+      and int(observed[1].split("=")[1]) >= 1, {"steps": steps, "observed": observed})
+
+
+_, state, _ = launch("app-log-rotation", [{"after": 0.01, "providers": []}] + [{"after": 0.5 + i / 10, "health": True} for i in range(6)],
+                     lambda rows, f: (f.root / "state/events.jsonl.1").is_file() and len(rows) >= 1, timeout=8,
+                     extra_env={"USAGE_TEST_LOG_MAX_BYTES": "600"})
+current, older = state / "events.jsonl", state / "events.jsonl.1"
+lines = (current.read_text().splitlines() if current.is_file() else []) + (older.read_text().splitlines() if older.is_file() else [])
+check("the app log appends JSON lines and rotates to one older file by size",
+      older.is_file() and not (state / "events.jsonl.1.1").exists() and lines != []
+      and all(isinstance(json.loads(x), dict) for x in lines) and (not current.is_file() or current.stat().st_size <= 600 or len(current.read_text().splitlines()) == 1),
+      {"files": sorted(x.name for x in state.iterdir()), "size": current.stat().st_size if current.is_file() else None})
+
 
 # The app ships its own reader: the bundled copy equals the repository reader and no path is recorded.
 bundled = APP / 'Contents/Resources/statusline.sh'
