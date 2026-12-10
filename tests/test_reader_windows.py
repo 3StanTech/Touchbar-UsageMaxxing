@@ -172,7 +172,9 @@ def windows():
         f.desktop_samples([sample, f.desktop_sample(org='12345678-0000-4000-8000-000000000099', fh=100)])
         replay = f.command('claude', 'manual')['week']
         assert replay['five_hour'] == merged['five_hour']
-        assert replay['request']['deferred_by'] == 'server_retry' and f.count['claude'] == 2
+        # The refusal opened recovery at 120 s, so the tap floor and Retry-After 120 end together.
+        assert replay['request']['deferred_by'] in ('server_retry', 'manual_floor') and f.count['claude'] == 2
+        assert replay['request']['deferred_until'] >= failed['server_retry_at']
         passed('S1: replays and wrong organizations do not advance age or issue requests')
 
         path = f.cache / 'statusline-claude-weekly.json'

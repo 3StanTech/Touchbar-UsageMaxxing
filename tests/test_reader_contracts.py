@@ -271,6 +271,20 @@ def check_grok_replacement_delivery(f):
     assert not namespace["REQUESTS"]["grok"]["attempted"]
     passed("older Grok delivery retains current-account cache and drops its old request feedback")
 
+    # The same replacement through the app's slot output: acquisition before the cache stamp and the
+    # read-back after it still judge the change against the sign-in the run acquired for.
+    import contextlib, io
+    auth.write_text('{"sign-in":{"key":"synthetic-prior-account"}}')
+    namespace["provider_snapshot"] = old_attempt_completes
+    namespace.update(SELECTED_PROVIDER="grok", CACHE_ONLY=False)
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        namespace["render_slots"]({}, auth.parent, "state")
+    card = json.loads(printed.getvalue())["grok"]
+    assert card["sign_in_changed"] is True and card["seven_day"]["pct"] == 43, card
+    assert card["request"]["attempted"] is False, card["request"]
+    passed("Grok replacement during acquisition, through the slot output: change kept, old request feedback dropped")
+
     def old_attempt_signs_out(name, fetch, *, credential_binding):
         namespace["note_request"](name, False, "manual_floor")
         auth.write_text("{}")

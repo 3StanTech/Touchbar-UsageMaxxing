@@ -32,7 +32,7 @@ def meta(f, provider='claude'):
     return json.loads((f.cache / f'statusline-{provider}-weekly.json.refresh.json').read_text())
 
 
-def due(f, provider='claude'):
+def due(f, provider='claude', age=70):
     """Metadata boundary: every local gate has elapsed (no real Retry-After is used here)."""
     m = meta(f, provider)
     for key in ('next_attempt_at', 'next_manual_at', 'recovery_next_at'):
@@ -47,7 +47,7 @@ def due(f, provider='claude'):
         d = json.loads(cache.read_text())
         if 'retry_at' in d: d['retry_at'] = time.time() - 1
         for key in ('fetched_at', 'five_hour_fetched_at', 'seven_day_fetched_at'):
-            if key in d: d[key] = time.time() - 70
+            if key in d: d[key] = time.time() - age
         cache.write_text(json.dumps(d))
 
 
@@ -70,19 +70,26 @@ try:
           and claude[1]['deferred_until'] and claude[1]['deferred_until'] > time.time(), claude[-1:])
 
     # Alternating refusals and successes: the episode records both.
-    f.sequence['claude'] = [{'status': 429, 'retry': 0}, {}, {'status': 429, 'retry': 0}, {}, {}, {}]
-    for step in range(6):
-        due(f)
+    f.sequence['claude'] = [{'status': 429, 'retry': 0}, {}, {'status': 429, 'retry': 0}, {}, {}]
+    for step in range(5):
+        # Past the longest spacing these steps reach (240 s at level 2), which counts from the last reading.
+        due(f, age=300)
+        if step == 4:
+            # Metadata boundary: the target already held for all but one of its `hold` successes.
+            m = meta(f); m.update(rate_limit_failures=0, recovery_successes=9, recovery_probe=True)
+            (f.cache / 'statusline-claude-weekly.json.refresh.json').write_text(json.dumps(m))
         f.command('claude')
         if step == 0:
             spacing = meta(f)['next_attempt_at'] - time.time()
-            check('429 spacing unchanged (60 s at level 1)', 50 <= spacing <= 65, spacing)
+            check('429 spacing at level 1 is really slower than the target (120 s)', 110 <= spacing <= 125, spacing)
     episode = meta(f)['throttle_episodes'][-1]
-    check('episode counts refusals and successes', episode.get('refused') == 2 and episode.get('successes') == 4 and episode.get('ended_at'), episode)
+    check('episode counts refusals and successes', episode.get('refused') == 2 and episode.get('successes') == 3 and episode.get('ended_at'), episode)
     attempts = [r for r in rows(f) if r['attempted']]
     refused = [r for r in attempts if r.get('http_status') == 429]
-    check('refused attempts logged with status, level and reason', len(refused) == 2 and all(r['outcome'] == 'rate_limited' and r['level'] == 1 for r in refused), refused)
-    check('recovery state follows the episode', [r['recovery_state'] for r in attempts[-6:]] == ['recovering'] * 5 + ['normal'], [r['recovery_state'] for r in attempts[-6:]])
+    check('refused attempts logged with status, level, hold and reason',
+          len(refused) == 2 and all(r['outcome'] == 'rate_limited' for r in refused) and [r['level'] for r in refused] == [1, 2]
+          and all(r['hold'] == 10 and r['probe'] is False for r in refused), refused)
+    check('recovery state follows the episode', [r['recovery_state'] for r in attempts[-5:]] == ['recovering'] * 4 + ['normal'], [r['recovery_state'] for r in attempts[-5:]])
 
     # A manual tap is logged as manual.
     due(f)
