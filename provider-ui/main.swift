@@ -79,15 +79,34 @@ private final class EventLog: @unchecked Sendable {
                 try? files.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                 files.createFile(atPath: url.path, contents: nil)
             }
-            guard let handle = try? FileHandle(forWritingTo: url) else { return }
-            let size = (try? handle.seekToEnd()) ?? 0
-            try? handle.write(contentsOf: line)
-            try? handle.close()
-            guard size + UInt64(line.count) > limit else { return }
-            let older = url.appendingPathExtension("1")
-            try? files.removeItem(at: older)
-            try? files.moveItem(at: url, to: older)
+            guard let handle = try? FileHandle(forUpdating: url) else { return Self.report("open failed") }
+            defer { try? handle.close() }
+            guard let size = try? handle.seekToEnd() else { return Self.report("seek failed") }
+            var row = line
+            // A row left partial by an earlier failed write is closed off, so this one starts on its own line.
+            if size > 0 {
+                do {
+                    try handle.seek(toOffset: size - 1)
+                    if try handle.read(upToCount: 1) != Data([0x0A]) { row.insert(0x0A, at: 0) }
+                    try handle.seek(toOffset: size)
+                } catch { return Self.report("seek failed") }
+            }
+            do {
+                try handle.write(contentsOf: row)
+            } catch {
+                // Cut a partial row back off; if that fails too, the next row starts on a new line.
+                do { try handle.truncate(atOffset: size) } catch { Self.report("truncate failed") }
+                return Self.report("write failed")
+            }
+            guard size + UInt64(row.count) > limit else { return }
+            // rename(2) replaces the older file in one step; on failure the older file stays.
+            if rename(url.path, url.appendingPathExtension("1").path) != 0 { Self.report("rotate failed: errno \(errno)") }
         }
+    }
+
+    /// The app log cannot record its own failures; they go to the system log.
+    private static func report(_ what: String) {
+        NSLog("UsageTouchBar event log %@", what)
     }
 
     /// Waits for every queued row, so a row written just before exit is not lost.
@@ -233,10 +252,15 @@ private func windowAgeLabel(_ meter: Meter, interval: TimeInterval, now: TimeInt
     guard meter.pct != nil,
           !meter.fresh(at: now, interval: interval) || (meter.freshnessBasis == "desktop_acquisition" && meter.resetsAt == nil)
     else { return nil }
-    guard let date = meter.fetchedAt?.timeIntervalSince1970, date <= now else { return "↻" }
-    let minutes = Int((now - date) / 60)
-    if minutes == 0 { return "↻\u{202F}<1m" }
-    return minutes >= 60 ? "↻\u{202F}\(minutes / 60)h" : "↻\u{202F}\(minutes)m"
+    return ageText(since: meter.fetchedAt, now: now)
+}
+
+/// Grok's weekly meter as shown. After its weekly reset (elapsed here, or the reader's `expired`
+/// card with the percentage cleared) it reads `7D —` until the next reading; `reset` says so.
+private func shownWeek(_ provider: Provider, now: TimeInterval) -> (meter: Meter, reset: Bool) {
+    let week = provider.week
+    guard provider.weeklyOnly, week.expired || (week.resetsAt.map { $0 <= now } ?? false) else { return (week, false) }
+    return (emptyMeter(), true)
 }
 
 private func healthDescription(_ provider: Provider, now: TimeInterval) -> String {
@@ -363,6 +387,9 @@ private func countdown(to stamp: TimeInterval?, now: TimeInterval) -> String? {
 
 private func lowercaseMeridiem(_ format: String) -> DateFormatter {
     let formatter = DateFormatter()
+    #if PROVIDER_TEST
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    #endif
     formatter.dateFormat = format
     formatter.amSymbol = "am"
     formatter.pmSymbol = "pm"
@@ -407,8 +434,19 @@ private func stripFonts() -> StripFonts {
     )
 }
 
+/// Text widths, remembered: layouts and every drawn frame measure the same few strings.
+private let measuredWidths: NSCache<NSString, NSNumber> = {
+    let cache = NSCache<NSString, NSNumber>()
+    cache.countLimit = 512
+    return cache
+}()
+
 private func textWidth(_ text: String, _ font: NSFont, kern: CGFloat = 0) -> CGFloat {
-    ceil((text as NSString).size(withAttributes: [.font: font, .kern: kern]).width)
+    let key = "\(font.fontName)|\(font.pointSize)|\(kern)|\(text)" as NSString
+    if let width = measuredWidths.object(forKey: key) { return CGFloat(width.doubleValue) }
+    let width = ceil((text as NSString).size(withAttributes: [.font: font, .kern: kern]).width)
+    measuredWidths.setObject(NSNumber(value: Double(width)), forKey: key)
+    return width
 }
 
 private func percentText(_ meter: Meter) -> String {
@@ -419,6 +457,11 @@ private func exactPercent(_ pct: Double?) -> String {
     guard let pct else { return "—" }
     let value = String(pct)
     return (value.hasSuffix(".0") ? String(value.dropLast(2)) : value) + "%"
+}
+
+/// Grok's tile keeps at most one decimal (cut, never rounded up); its page keeps the exact value.
+private func tilePercent(_ pct: Double) -> String {
+    exactPercent((pct * 10).rounded(.towardZero) / 10)
 }
 
 /// The pace mark: how much of the week has passed.
@@ -513,16 +556,32 @@ private struct TileModel {
     var stale = false
     var color: NSColor
     var reset: TimeInterval? = nil
+    /// False only when even the marker-only layout overflows; drawing then clips to the tile.
+    var fits = true
 
+    /// Everything drawn: texts, tones and colours, segments, fill, notch, tile colour and fit.
     var signature: String {
-        let texts = (left + right).map { $0.style == .segments ? "seg\(Int(ceil(($0.percent ?? 0) / 20)))" : $0.text + $0.tone + ($0.dim ? "~" : "") }
-        return "\(key):\(empty?.text ?? "")|\(texts.joined(separator: ","))|\(fill.map { String(format: "%.4f", $0) } ?? "-")|\(stale)|\(nameShown)"
+        let parts = ([empty].compactMap { $0 } + left + right).map(\.signature).joined(separator: ",")
+        return "\(key):\(parts)|\(number(fill))|\(number(notch))|\(colorKey(color))|\(stale)|\(nameShown)|\(level)"
     }
 }
 
-private func compactAge(_ age: String, level: Int) -> String {
-    level >= 2 ? age.replacingOccurrences(of: "\u{202F}", with: "") : age
+private func number(_ value: Double?) -> String { value.map { String(format: "%.6f", $0) } ?? "-" }
+
+private func colorKey(_ color: NSColor) -> String {
+    guard let c = color.usingColorSpace(.sRGB) else { return color.description }
+    return String(format: "%.3f/%.3f/%.3f/%.3f", c.redComponent, c.greenComponent, c.blueComponent, c.alphaComponent)
 }
+
+extension TilePart {
+    fileprivate var signature: String {
+        let shown = style == .segments ? "seg\(Int(ceil((percent ?? 0) / 20)))" : text
+        return shown + tone + (dim ? "~" : "") + colorKey(color)
+    }
+}
+
+/// A stale meter on a tile: a bare amber ↻. Its age in minutes is on the page and in the menu.
+private let staleMark = TilePart(text: " ↻", style: .time, color: staleAmber, tone: "amber")
 
 /// Left group: five-hour segments, percentage and countdown, or `Limit 1h 11m`.
 private func tileLeftParts(_ provider: Provider, level: Int, now: TimeInterval) -> [TilePart] {
@@ -536,23 +595,24 @@ private func tileLeftParts(_ provider: Provider, level: Int, now: TimeInterval) 
                 TilePart(text: " " + left, style: .time, color: dimWhite, tone: "dim")]
     }
     var parts: [TilePart] = []
-    if level < 4 {
+    if level < 3 {
         parts.append(.segments(five, dim: age != nil))
         parts.append(TilePart(text: " ", style: .time, color: dimWhite, tone: "dim"))
     }
     parts.append(TilePart(text: percentText(five), style: .number, color: five.pct == nil ? dimWhite : five.color,
                           tone: five.pct == nil ? "dim" : "usage", dim: age != nil))
-    // Level 3: a tile whose two windows share one age shows it once, on the right.
-    let shared = age != nil && age == weekAge && level >= 3
-    if let age, !shared {
-        parts.append(TilePart(text: " " + compactAge(age, level: level), style: .time, color: staleAmber, tone: "amber"))
+    // Level 2: a tile whose two windows are both stale shows one ↻, on the right.
+    let shared = age != nil && weekAge != nil && level >= 2
+    if age != nil, !shared {
+        parts.append(staleMark)
     } else if age == nil, let left = countdown(to: five.resetsAt, now: now) ?? (five.end.isEmpty ? nil : five.end) {
         parts.append(TilePart(text: " " + left, style: .time, color: dimWhite, tone: "dim"))
     }
     return parts
 }
 
-/// Right group: `7D` and the weekly percentage (Grok keeps its exact decimal), or the weekly `Limit`.
+/// Right group: `7D` and the weekly percentage (Grok keeps one decimal until level 2, then a whole
+/// percent so its name stays), or the weekly `Limit`.
 private func tileRightParts(_ provider: Provider, week: Meter, level: Int, now: TimeInterval) -> [TilePart] {
     let age = windowAgeLabel(week, interval: provider.pollInterval, now: now)
     var parts: [TilePart] = []
@@ -564,44 +624,48 @@ private func tileRightParts(_ provider: Provider, week: Meter, level: Int, now: 
             parts.append(TilePart(text: "Limit", style: .limit, color: limitRed, tone: "limit"))
             if !shown.isEmpty { parts.append(TilePart(text: " " + shown, style: .time, color: dimWhite, tone: "dim")) }
         } else {
-            parts.append(TilePart(text: provider.weeklyOnly ? exactPercent(pct) : percentText(week), style: .number,
+            parts.append(TilePart(text: provider.weeklyOnly && level < 2 ? tilePercent(pct) : percentText(week), style: .number,
                                   color: week.color, tone: "usage", dim: age != nil))
         }
     } else {
         parts.append(TilePart(text: "—", style: .number, color: dimWhite, tone: "dim"))
     }
-    if let age { parts.append(TilePart(text: " " + compactAge(age, level: level), style: .time, color: staleAmber, tone: "amber")) }
+    if age != nil { parts.append(staleMark) }
     return parts
 }
 
 /// Builds one tile. The fit ladder applies, in order, until the left and right groups clear by
-/// 8 pt: (1) drop `7D` and shorten a weekly-limit reset to its day, (2) compact ages, (3) one shared
-/// stale age, (4) drop the five-hour segments. If that still overflows, the name gives way to its marker.
+/// 8 pt: (1) drop `7D` and shorten a weekly-limit reset to its day, (2) one ↻ for two stale windows,
+/// and Grok's whole percent, (3) drop the five-hour segments. If that still overflows, the name gives
+/// way to its marker.
 private func tileModel(_ key: String, _ source: Provider, rect: NSRect, now: TimeInterval, fonts: StripFonts) -> TileModel {
     let nameEnd = rect.minX + 20 + textWidth(source.name, fonts.name) + 8
     var model = TileModel(key: key, name: source.name, rect: rect, nameEnd: nameEnd, color: source.week.color)
-    if let empty = emptyProviderLabel(source) {
+    // Grok after its weekly reset: `7D —` and no fill until the next reading.
+    let (week, afterReset) = shownWeek(source, now: now)
+    if !afterReset, let empty = emptyProviderLabel(source) {
         model.empty = TilePart(text: empty, style: .time, color: empty == "Loading" ? dimWhite : staleAmber,
                                tone: empty == "Loading" ? "dim" : "amber")
+        model.fits = nameEnd + model.empty!.width(fonts) + 8 <= rect.maxX + 0.001
         return model
     }
     var provider = source
-    // Grok after its weekly reset: `7D —` and no fill until the next reading.
-    if provider.weeklyOnly, let reset = provider.week.resetsAt, reset <= now { provider.week = emptyMeter() }
-    let week = provider.week
+    provider.week = week
     model.color = week.color
     model.fill = week.pct.map { min(100, max(0, $0)) / 100 }
     model.notch = week.pct == nil ? nil : elapsedFraction(week, now: now)
     model.stale = windowAgeLabel(week, interval: provider.pollInterval, now: now) != nil
     model.reset = week.resetsAt
-    for level in 0...4 {
+    func fits() -> Bool { model.nameEnd + partsWidth(model.left, fonts) + 8 + partsWidth(model.right, fonts) + 8 <= rect.maxX + 0.001 }
+    for level in 0...3 {
         model.level = level
         model.left = tileLeftParts(provider, level: level, now: now)
         model.right = tileRightParts(provider, week: week, level: level, now: now)
-        if nameEnd + partsWidth(model.left, fonts) + 8 + partsWidth(model.right, fonts) + 8 <= rect.maxX + 0.001 { return model }
+        if fits() { return model }
     }
     model.nameShown = false
     model.nameEnd = rect.minX + 20
+    model.fits = fits()
     return model
 }
 
@@ -614,12 +678,17 @@ private struct PageModel {
     var barColor: NSColor = dimWhite
     var barDim = false
     var botPercent: Double? = nil
+    var botDim = false
     var notch: Double? = nil
     var after: [TilePart] = []
+    /// Product rows that did not fit the page width.
+    var hiddenProducts = 0
 
     var texts: [String] { (lead + after).filter { $0.style != .segments && $0.style != .separator }.map(\.text) }
+    /// Everything drawn, as `TileModel.signature`.
     var signature: String {
-        "\(key):\(texts.joined(separator: ","))|\(barPercent ?? -1)|\(botPercent ?? -1)|\(barDim)"
+        let parts = (lead + after).map(\.signature).joined(separator: ",")
+        return "\(key):\(parts)|\(number(barPercent))|\(colorKey(barColor))|\(barDim)|\(number(botPercent))|\(botDim)|\(number(notch))"
     }
 }
 
@@ -636,8 +705,7 @@ private func pageBarWidth(_ page: PageModel, width: CGFloat, fonts: StripFonts) 
 
 private func pageModel(_ key: String, _ provider: Provider, width: CGFloat, now: TimeInterval, fonts: StripFonts) -> PageModel {
     var page = PageModel(key: key, name: provider.name)
-    var week = provider.week
-    if provider.weeklyOnly, let reset = week.resetsAt, reset <= now { week = emptyMeter() }
+    let week = shownWeek(provider, now: now).meter
     let weekAge = windowAgeLabel(week, interval: provider.pollInterval, now: now)
     page.barPercent = week.pct
     page.barColor = week.color
@@ -673,37 +741,60 @@ private func pageModel(_ key: String, _ provider: Provider, width: CGFloat, now:
     }
     // Grok: the weekly total with Grok Bot's share inside the fill and the other products after it.
     let products = week.pct == nil ? nil : provider.products
+    // The product share ages on the same clock and freshness target as the weekly meter.
+    let productsStale = products.map { products in
+        guard products.isFresh, let stamp = products.fetchedAt?.timeIntervalSince1970 else { return true }
+        return now - stamp < 0 || now - stamp > provider.pollInterval + 5
+    } ?? false
     page.after = [weekPart]
-    if let weekAge, products?.isFresh != false { page.after.append(TilePart(text: " " + weekAge, style: .time, color: staleAmber, tone: "amber")) }
+    // A stale share shows its own age after the legend; the total's age would repeat it.
+    if let weekAge, products == nil || !productsStale { page.after.append(TilePart(text: " " + weekAge, style: .time, color: staleAmber, tone: "amber")) }
     page.after.append(.separator)
     var legend: [TilePart] = []
+    var rows: [TilePart] = []
     var productAge: TilePart?
     if let products {
         page.botPercent = min(products.botPercent, week.pct ?? 0)
-        let dim = !products.isFresh
-        legend.append(TilePart(text: "Grok Bot " + exactPercent(products.botPercent), style: .number, color: grokBotBlue, tone: "bot", dim: dim))
+        page.botDim = productsStale
+        legend.append(TilePart(text: "Grok Bot " + exactPercent(products.botPercent), style: .number, color: grokBotBlue, tone: "bot", dim: productsStale))
         for row in products.rows where row.name != "GrokBot" && row.percent > 0 {
             let name = row.name.hasPrefix("Grok") && row.name.count > 4 ? String(row.name.dropFirst(4)) : row.name
-            legend.append(TilePart(text: "  ·  \(name) \(exactPercent(row.percent))", style: .time, color: dimWhite, tone: "dim", dim: dim))
+            rows.append(TilePart(text: "  ·  \(name) \(exactPercent(row.percent))", style: .time, color: dimWhite, tone: "dim", dim: productsStale))
         }
-        if dim { productAge = TilePart(text: " " + ageText(since: products.fetchedAt, now: now), style: .time, color: staleAmber, tone: "amber") }
+        if productsStale { productAge = TilePart(text: " " + ageText(since: products.fetchedAt, now: now), style: .time, color: staleAmber, tone: "amber") }
     } else {
         legend.append(TilePart(text: "Bot share unavailable", style: .time, color: staleAmber, tone: "amber"))
     }
-    func assemble() -> [TilePart] {
-        var parts = page.after + legend
-        if let productAge { parts.append(productAge) }
-        if let resets { parts += [.separator, resets] }
-        return parts
+    // Keep the bar readable (60 pt): each product row is kept, in order, while it still fits;
+    // rows that do not fit are counted in a trailing `+N`.
+    var tail: [TilePart] = []
+    if let productAge { tail.append(productAge) }
+    if let resets { tail += [.separator, resets] }
+    let more = { (n: Int) in TilePart(text: "  +\(n)", style: .time, color: dimWhite, tone: "dim", dim: productsStale) }
+    let fixed = pageNameEnd(page.name, fonts: fonts) + partsWidth(page.lead, fonts) + 6 + 10
+        + partsWidth(page.after + legend + tail, fonts)
+    let room = width - fixed - 60
+    func keep(_ room: CGFloat) -> [TilePart] {
+        var left = room
+        return rows.filter { row in
+            let w = row.width(fonts)
+            guard w <= left else { return false }
+            left -= w
+            return true
+        }
     }
-    // Keep the bar readable: the last product rows give way first.
-    let base = page
-    page.after = assemble()
-    while legend.count > 1, pageBarWidth(page, width: width, fonts: fonts) < 60 {
-        legend.removeLast()
-        page = base
-        page.after = assemble()
+    var kept = keep(room)
+    // When some rows give way, the `+N` takes its room first. The reserved count only grows, so
+    // this ends, and the count shown is never wider than the room reserved for it.
+    var reserved = 0
+    while kept.count < rows.count {
+        let count = max(reserved, rows.count - kept.count)
+        if count == reserved { break }
+        reserved = count
+        kept = keep(room - more(count).width(fonts))
     }
+    page.hiddenProducts = rows.count - kept.count
+    page.after += legend + kept + (page.hiddenProducts > 0 ? [more(page.hiddenProducts)] : []) + tail
     return page
 }
 
@@ -732,9 +823,10 @@ private func easeOutInverse(_ y: Double) -> Double {
 }
 
 private final class UsageStripView: NSView {
-    var claude = Provider(name: "Claude", five: emptyMeter(), week: emptyMeter())
-    var codex = Provider(name: "Codex", five: emptyMeter(), week: emptyMeter())
-    var grok = Provider(name: "Grok", five: emptyMeter(), week: emptyMeter())
+    // Any change to a row invalidates the cached tile and page layouts.
+    var claude = Provider(name: "Claude", five: emptyMeter(), week: emptyMeter()) { didSet { generation += 1 } }
+    var codex = Provider(name: "Codex", five: emptyMeter(), week: emptyMeter()) { didSet { generation += 1 } }
+    var grok = Provider(name: "Grok", five: emptyMeter(), week: emptyMeter()) { didSet { generation += 1 } }
 
     subscript(key: String) -> Provider {
         get {
@@ -757,16 +849,46 @@ private final class UsageStripView: NSView {
     /// A page returned to the strip: its provider and `tap` or `timeout`.
     var onPageClose: ((String, String) -> Void)?
     private(set) var page: String?
-    var reduceMotionOverride = false
+    var reduceMotionOverride = false {
+        didSet { if reduceMotion { settleMotion() } }
+    }
+    /// While the overlay is off screen no frames are drawn; tweens still end on the clock.
+    var suspended = false {
+        didSet {
+            guard suspended != oldValue else { return }
+            // Rows that changed off screen show as they are now; no reset replays on Show,
+            // and a tap queued behind a collapse does not land later.
+            drawnFill.removeAll()
+            drains.removeAll()
+            queuedTap = nil
+            needsDisplay = true
+            scheduleFrames()
+        }
+    }
+    /// What the last draw showed: `strip`, `page:<key>` or `transition:<key>`.
+    private(set) var drawnPresentation = "strip"
     private var lastTouchAt: TimeInterval = -1
     private var pressStart: TimeInterval?
     private var rings: [String: (start: TimeInterval, stale: Bool)] = [:]
     private var transition: (key: String, start: TimeInterval, opening: Bool)?
+    /// A tap that landed while a page was still collapsing over the tiles; it runs once they are back.
+    private var queuedTap: (key: String, source: String)?
     private var pageOpenedAt: TimeInterval = 0
     private var pageTimer: Timer?
+    private var pageInstance = 0
     private var drains: [String: (start: TimeInterval, from: Double, to: Double)] = [:]
-    private var drawnFill: [String: (fill: Double, reset: TimeInterval?)] = [:]
-    private var animationTimer: Timer?
+    private struct FillState {
+        var fill: Double
+        var reset: TimeInterval?
+        var ended: Bool
+    }
+    private var drawnFill: [String: FillState] = [:]
+    private var frameTimer: Timer?
+    private var frameInterval: TimeInterval = 0
+    private var generation = 0
+    private var tileCache: (generation: Int, content: NSRect, built: TimeInterval, validUntil: TimeInterval, models: [TileModel])?
+    private var pageCache: (generation: Int, key: String, width: CGFloat, built: TimeInterval, validUntil: TimeInterval, model: PageModel, barWidth: CGFloat)?
+    private var motionObserver: NSObjectProtocol?
     private static let pressSeconds: TimeInterval = 0.12
     private static let ringHoldSeconds: TimeInterval = 0.15
     private static let ringFadeSeconds: TimeInterval = 0.25
@@ -779,6 +901,11 @@ private final class UsageStripView: NSView {
         super.init(frame: NSRect(x: 0, y: 0, width: touchStripWidth, height: stripHeight))
         // Touch Bar fingers arrive as direct touches, not mouse clicks; without this the strip never saw a tap.
         allowedTouchTypes = [.direct, .indirect]
+        motionObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in if self?.reduceMotion == true { self?.settleMotion() } }
+        }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -795,6 +922,8 @@ private final class UsageStripView: NSView {
         visibleRect.isEmpty ? bounds : bounds.intersection(visibleRect)
     }
 
+    private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
     func show(_ slots: [String: Provider]) -> [TimeInterval] {
         for (key, row) in slots { self[key] = row }
         needsDisplay = true
@@ -803,34 +932,45 @@ private final class UsageStripView: NSView {
 
     func provider(_ key: String) -> Provider { self[slotKey(key)] }
 
-    /// What the strip and both pages show for `now`, without pixels; equal signatures look the same.
+    /// What is on screen for `now` (the tiles, or the open page) at the width it is drawn,
+    /// without pixels; equal signatures look the same.
     func displaySignature(now: TimeInterval) -> String {
         let fonts = stripFonts()
-        let frame = NSRect(x: 0, y: 0, width: 621, height: stripHeight)
-        let rects = tileRects(frame)
-        let tiles = tileKeys.map { tileModel($0, provider($0), rect: rects[$0]!, now: now, fonts: fonts).signature }
-        let pages = ["codex", "grok"].map { pageModel($0, provider($0), width: frame.width, now: now, fonts: fonts).signature }
-        return (tiles + pages).joined(separator: "|")
+        let content = self.content
+        let pageKey = page ?? transition?.key
+        var parts: [String] = []
+        // The tiles show on the strip and fade during a page transition.
+        if page == nil || transition != nil {
+            let rects = tileRects(content)
+            parts += tileKeys.map { tileModel($0, provider($0), rect: rects[$0]!, now: now, fonts: fonts).signature }
+        }
+        if let pageKey, page != nil || transition?.opening == false {
+            parts.append(pageModel(pageKey, provider(pageKey), width: content.width, now: now, fonts: fonts).signature)
+        }
+        return parts.joined(separator: "|")
     }
 
     // MARK: Feedback and navigation
 
     func press() {
         guard !reduceMotion else { return }
-        pressStart = ProcessInfo.processInfo.systemUptime
-        startAnimating()
+        pressStart = uptime
+        needsDisplay = true
+        scheduleFrames()
     }
 
     /// A provider's reading landed for a tap: green when fresh, amber when not.
     func ring(_ key: String, stale: Bool) {
-        rings[key] = (ProcessInfo.processInfo.systemUptime, stale)
-        startAnimating()
+        rings[key] = (uptime, stale)
+        needsDisplay = true
+        scheduleFrames()
     }
 
     func openPage(_ key: String) {
+        queuedTap = nil
         pageTimer?.invalidate()
         page = key
-        let now = ProcessInfo.processInfo.systemUptime
+        let now = uptime
         pageOpenedAt = now
         var start = now
         if let t = transition, !t.opening, t.key == key {
@@ -838,12 +978,16 @@ private final class UsageStripView: NSView {
             start = now - Self.pageSeconds * easeOutInverse(1 - easeOut((now - t.start) / Self.pageSeconds))
         }
         transition = reduceMotion ? nil : (key, start, true)
+        pageInstance += 1
+        let instance = pageInstance
         let timer = Timer(timeInterval: Self.pageTimeout, repeats: false) { [weak self] _ in
-            Task { @MainActor in self?.closePage(reason: "timeout") }
+            // Only the page this timer was set for returns; a later page has its own.
+            Task { @MainActor in if self?.pageInstance == instance { self?.closePage(reason: "timeout") } }
         }
         RunLoop.main.add(timer, forMode: .common)
         pageTimer = timer
-        startAnimating()
+        needsDisplay = true
+        scheduleFrames()
     }
 
     func closePage(reason: String) {
@@ -851,39 +995,73 @@ private final class UsageStripView: NSView {
         pageTimer?.invalidate()
         pageTimer = nil
         page = nil
-        let now = ProcessInfo.processInfo.systemUptime
+        let now = uptime
         var start = now
         if let t = transition, t.opening, t.key == key {
             // Closed while opening: shrink back from the size it has now.
             start = now - Self.pageSeconds * easeOutInverse(1 - easeOut((now - t.start) / Self.pageSeconds))
         }
         transition = reduceMotion ? nil : (key, start, false)
-        startAnimating()
+        needsDisplay = true
+        scheduleFrames()
         onPageClose?(key, reason)
     }
 
-    private func startAnimating() {
+    /// Reduce Motion turned on: every tween ends where it was going.
+    private func settleMotion() {
+        pressStart = nil
+        drains.removeAll()
+        if transition != nil { endTransition() }
         needsDisplay = true
-        guard animationTimer == nil else { return }
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.animationTick() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        animationTimer = timer
+        scheduleFrames()
     }
 
-    private func animationTick() {
-        let now = ProcessInfo.processInfo.systemUptime
+    private func endTransition() {
+        transition = nil
+        guard let tap = queuedTap else { return }
+        queuedTap = nil
+        onTap?(tap.key, tap.source)
+    }
+
+    /// 60 Hz only while something tweens; an open page's countdown at 30 Hz (once a second, stepped,
+    /// with Reduce Motion); a static ring until it ends; nothing while idle or off screen.
+    private func frameDelay(at now: TimeInterval) -> TimeInterval? {
+        guard !suspended else { return nil }
+        if transition != nil || !drains.isEmpty || pressStart != nil || (!rings.isEmpty && !reduceMotion) { return 1.0 / 60 }
+        var delays: [TimeInterval] = []
+        if let end = rings.values.map({ $0.start + Self.reducedRingSeconds }).min() { delays.append(max(0.01, end - now)) }
+        if page != nil { delays.append(reduceMotion ? 1 : 1.0 / 30) }
+        return delays.min()
+    }
+
+    private func scheduleFrames() {
+        guard let interval = frameDelay(at: uptime) else {
+            frameTimer?.invalidate()
+            frameTimer = nil
+            return
+        }
+        if frameTimer != nil, abs(frameInterval - interval) < 0.001 { return }
+        frameTimer?.invalidate()
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.frameTick() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        frameTimer = timer
+        frameInterval = interval
+    }
+
+    private func frameTick() {
+        let now = uptime
+        if reduceMotion {
+            pressStart = nil
+            drains.removeAll()
+        }
         if let start = pressStart, now - start > Self.pressSeconds { pressStart = nil }
         rings = rings.filter { ringAlpha($0.value.start, now: now) != nil }
-        if let t = transition, now - t.start > Self.pageSeconds { transition = nil }
+        if let t = transition, reduceMotion || now - t.start > Self.pageSeconds { endTransition() }
         drains = drains.filter { now - $0.value.start <= Self.drainSeconds }
         needsDisplay = true
-        // The open page's countdown hairline moves until the page returns.
-        if pressStart == nil && rings.isEmpty && transition == nil && drains.isEmpty && page == nil {
-            animationTimer?.invalidate()
-            animationTimer = nil
-        }
+        scheduleFrames()
     }
 
     /// Snaps bright on touch-down, so the touch registers at once, then eases back over 120 ms.
@@ -918,18 +1096,24 @@ private final class UsageStripView: NSView {
     }
 
     func tap(at x: CGFloat, source: String) {
-        onTap?(tile(at: x), source)
+        let key = tile(at: x)
+        if let t = transition, !t.opening, t.key != key {
+            // The page still covers the tiles while it collapses; the tap lands once they are back.
+            queuedTap = (key, source)
+            return
+        }
+        onTap?(key, source)
     }
 
     override func touchesBegan(with event: NSEvent) {
         guard let touch = event.touches(matching: .began, in: self).first(where: { $0.type == .direct }) else { return }
-        lastTouchAt = ProcessInfo.processInfo.systemUptime
+        lastTouchAt = uptime
         tap(at: touch.location(in: self).x, source: "touch")
     }
 
     override func mouseDown(with event: NSEvent) {
         // A touch may also be delivered as a synthesized click; count it once.
-        guard ProcessInfo.processInfo.systemUptime - lastTouchAt > 0.5 else { return }
+        guard uptime - lastTouchAt > 0.5 else { return }
         tap(at: convert(event.locationInWindow, from: nil).x, source: "mouse")
     }
 
@@ -940,37 +1124,83 @@ private final class UsageStripView: NSView {
         guard content.width > 0 else { return }
         let fonts = stripFonts()
         let now = Date().timeIntervalSince1970
-        let uptime = ProcessInfo.processInfo.systemUptime
-        let rects = tileRects(content)
-        let models = tileKeys.map { tileModel($0, provider($0), rect: rects[$0]!, now: now, fonts: fonts) }
-        noteDrains(models, now: now, uptime: uptime)
+        let uptime = self.uptime
+        noteDrains(now: now, uptime: uptime)
         NSGraphicsContext.current?.saveGraphicsState()
         NSBezierPath(rect: content).addClip()
         defer { NSGraphicsContext.current?.restoreGraphicsState() }
+        let press = pressAmount(now: uptime)
         if let t = transition {
+            drawnPresentation = "transition:\(t.key)"
             let eased = easeOut((uptime - t.start) / Self.pageSeconds)
-            drawExpanding(models, key: t.key, progress: CGFloat(t.opening ? eased : 1 - eased),
-                          content: content, now: now, uptime: uptime, fonts: fonts)
+            drawExpanding(tileModels(content, now: now, fonts: fonts), key: t.key, progress: CGFloat(t.opening ? eased : 1 - eased),
+                          press: press, content: content, now: now, uptime: uptime, fonts: fonts)
         } else if let key = page {
+            drawnPresentation = "page:\(key)"
             drawPage(key, content: content, now: now, uptime: uptime, fonts: fonts)
         } else {
-            let press = pressAmount(now: uptime)
-            for model in models { drawTile(model, press: press, uptime: uptime, fonts: fonts) }
+            drawnPresentation = "strip"
+            for model in tileModels(content, now: now, fonts: fonts) { drawTile(model, press: press, uptime: uptime, fonts: fonts) }
         }
     }
 
-    /// A weekly window that resets drains its fill to the new reading over 300 ms.
-    /// Plain percentage changes never tween.
-    private func noteDrains(_ models: [TileModel], now: TimeInterval, uptime: TimeInterval) {
-        for model in models {
-            let fill = model.empty == nil ? (model.fill ?? 0) : 0
-            defer { drawnFill[model.key] = (fill, model.reset) }
-            guard let previous = drawnFill[model.key], previous.fill > fill + 0.001, !reduceMotion else { continue }
-            let newWindow = (model.reset ?? 0) > (previous.reset ?? .greatestFiniteMagnitude) + 60
-            let ended = previous.reset.map { $0 <= now } ?? false
-            guard model.empty == nil, newWindow || ended else { continue }
-            drains[model.key] = (uptime, displayedFill(model.key, previous.fill, uptime: uptime), fill)
-            startAnimating()
+    /// Tile layouts change with the rows, the width, and the clock (see `layoutExpiry`).
+    private func tileModels(_ content: NSRect, now: TimeInterval, fonts: StripFonts) -> [TileModel] {
+        if let cache = tileCache, cache.generation == generation, cache.content == content,
+           cache.built <= now, now < cache.validUntil { return cache.models }
+        let rects = tileRects(content)
+        let models = tileKeys.map { tileModel($0, provider($0), rect: rects[$0]!, now: now, fonts: fonts) }
+        tileCache = (generation, content, now, layoutExpiry(now), models)
+        return models
+    }
+
+    /// A layout holds until the next whole second (ages, countdowns) or the next moment a window
+    /// resets or a reading becomes current or passes its freshness target (which still counts as
+    /// fresh at the instant itself), whichever comes first. A clock set back rebuilds it.
+    private func layoutExpiry(_ now: TimeInterval) -> TimeInterval {
+        var moments = [floor(now) + 1]
+        for row in [claude, codex, grok] {
+            var stamps = row.windows.compactMap { $0.1.fetchedAt?.timeIntervalSince1970 }
+            if let stamp = row.products?.fetchedAt?.timeIntervalSince1970 { stamps.append(stamp) }
+            moments += row.windows.compactMap { $0.1.resetsAt }
+            moments += stamps.flatMap { [$0, $0 + row.pollInterval + 5 + 0.001] }
+        }
+        return moments.filter { $0 > now }.min() ?? floor(now) + 1
+    }
+
+    /// The weekly fill a tile or page draws, the window it belongs to, and whether that window ended;
+    /// nil while the tile shows `Loading` or `↻`.
+    private func fillState(_ key: String, now: TimeInterval) -> FillState? {
+        let source = provider(key)
+        let (week, afterReset) = shownWeek(source, now: now)
+        if !afterReset && emptyProviderLabel(source) != nil { return nil }
+        let original = source.week
+        return FillState(fill: week.pct.map { min(100, max(0, $0)) / 100 } ?? 0, reset: original.resetsAt,
+                         ended: afterReset || original.expired || (original.resetsAt.map { $0 <= now } ?? false))
+    }
+
+    /// A weekly window that resets drains its fill to the new reading over 300 ms, through a card
+    /// that cleared the reset on the way. Plain percentage changes never tween.
+    private func noteDrains(now: TimeInterval, uptime: TimeInterval) {
+        for key in tileKeys {
+            guard let state = fillState(key, now: now) else {
+                drawnFill[key] = nil
+                drains[key] = nil
+                continue
+            }
+            let previous = drawnFill[key]
+            // A card without a reset keeps the window it came after.
+            drawnFill[key] = FillState(fill: state.fill, reset: state.reset ?? previous?.reset, ended: state.ended)
+            // A drain follows a reading that changes under it, from where the fill is drawn now.
+            if let drain = drains[key], abs(drain.to - state.fill) > 0.001 {
+                drains[key] = (uptime, displayedFill(key, drain.to, uptime: uptime), state.fill)
+            }
+            guard let previous, previous.fill > state.fill + 0.001, !reduceMotion, !suspended else { continue }
+            let newWindow = (state.reset ?? 0) > (previous.reset ?? .greatestFiniteMagnitude) + 60
+            let ended = state.ended || previous.ended || (previous.reset.map { $0 <= now } ?? false)
+            guard newWindow || ended else { continue }
+            drains[key] = (uptime, displayedFill(key, previous.fill, uptime: uptime), state.fill)
+            scheduleFrames()
         }
     }
 
@@ -1009,6 +1239,10 @@ private final class UsageStripView: NSView {
         NSGraphicsContext.current?.restoreGraphicsState()
         drawRing(model.key, in: rect, uptime: uptime)
 
+        // Text never leaves its tile, even when nothing more can give way.
+        NSGraphicsContext.current?.saveGraphicsState()
+        defer { NSGraphicsContext.current?.restoreGraphicsState() }
+        NSBezierPath(rect: rect).addClip()
         markColor(model.name).setFill()
         NSBezierPath(roundedRect: NSRect(x: rect.minX + 8, y: mid - 4, width: 8, height: 8), xRadius: 2, yRadius: 2).fill()
         if model.nameShown {
@@ -1019,8 +1253,10 @@ private final class UsageStripView: NSView {
             drawParts([empty], x: rect.maxX - 8 - width, mid: mid, fonts: fonts)
             return
         }
+        let rightX = max(model.nameEnd, rect.maxX - 8 - partsWidth(model.right, fonts))
+        drawParts(model.right, x: rightX, mid: mid, fonts: fonts)
+        if !model.fits { NSBezierPath(rect: NSRect(x: rect.minX, y: rect.minY, width: max(0, rightX - 8 - rect.minX), height: rect.height)).addClip() }
         drawParts(model.left, x: model.nameEnd, mid: mid, fonts: fonts)
-        drawParts(model.right, x: rect.maxX - 8 - partsWidth(model.right, fonts), mid: mid, fonts: fonts)
     }
 
     private func drawRing(_ key: String, in rect: NSRect, uptime: TimeInterval) {
@@ -1033,30 +1269,47 @@ private final class UsageStripView: NSView {
     }
 
     /// Opening or closing a page: the tile grows from where it sits (or shrinks back) while the others fade.
-    private func drawExpanding(_ models: [TileModel], key: String, progress: CGFloat, content: NSRect,
+    private func drawExpanding(_ models: [TileModel], key: String, progress: CGFloat, press: CGFloat, content: NSRect,
                                now: TimeInterval, uptime: TimeInterval, fonts: StripFonts) {
         guard let start = models.first(where: { $0.key == key })?.rect else { return }
         let context = NSGraphicsContext.current?.cgContext
         context?.saveGState()
         context?.setAlpha(1 - progress)
         context?.beginTransparencyLayer(auxiliaryInfo: nil)
-        for model in models { drawTile(model, press: 0, uptime: uptime, fonts: fonts) }
+        for model in models { drawTile(model, press: press, uptime: uptime, fonts: fonts) }
         context?.endTransparencyLayer()
         context?.restoreGState()
         let rect = NSRect(x: start.minX + (content.minX - start.minX) * progress, y: content.minY,
                           width: start.width + (content.width - start.width) * progress, height: stripHeight)
         NSColor.black.setFill()
         rect.insetBy(dx: -3, dy: 0).fill()
-        drawTile(tileModel(key, provider(key), rect: rect, now: now, fonts: fonts), press: 0, uptime: uptime, fonts: fonts)
+        drawTile(tileModel(key, provider(key), rect: rect, now: now, fonts: fonts), press: press, uptime: uptime, fonts: fonts)
+    }
+
+    /// The page layout, rebuilt when the rows or the width change, or when it expires (`layoutExpiry`).
+    private func pageLayout(_ key: String, width: CGFloat, now: TimeInterval, fonts: StripFonts) -> (model: PageModel, barWidth: CGFloat) {
+        if let cache = pageCache, cache.generation == generation, cache.key == key, cache.width == width,
+           cache.built <= now, now < cache.validUntil {
+            return (cache.model, cache.barWidth)
+        }
+        let model = pageModel(key, provider(key), width: width, now: now, fonts: fonts)
+        let barWidth = max(24, pageBarWidth(model, width: width, fonts: fonts))
+        pageCache = (generation, key, width, now, layoutExpiry(now), model, barWidth)
+        return (model, barWidth)
     }
 
     private func drawPage(_ key: String, content: NSRect, now: TimeInterval, uptime: TimeInterval, fonts: StripFonts) {
-        let model = pageModel(key, provider(key), width: content.width, now: now, fonts: fonts)
+        var (model, barWidth) = pageLayout(key, width: content.width, now: now, fonts: fonts)
+        // A weekly reset drains the page bar just as it drains the tile.
+        if drains[key] != nil, model.barPercent != nil || model.key == "grok" {
+            model.barPercent = displayedFill(key, (model.barPercent ?? 0) / 100, uptime: uptime) * 100
+        }
         let mid = content.midY
         let left = content.minX
         NSColor.white.withAlphaComponent(0.09).setFill()
         NSBezierPath(roundedRect: NSRect(x: left, y: content.minY + 1, width: content.width, height: stripHeight - 2), xRadius: 6, yRadius: 6).fill()
-        // ‹ to go back, a divider, and the auto-return hairline shrinking along the top edge.
+        // ‹ to go back, a divider, and the auto-return hairline shrinking along the top edge
+        // (in whole steps of a second with Reduce Motion).
         let chevron = NSBezierPath()
         chevron.move(to: NSPoint(x: left + 14, y: mid + 5.5))
         chevron.line(to: NSPoint(x: left + 9, y: mid))
@@ -1068,7 +1321,8 @@ private final class UsageStripView: NSView {
         chevron.stroke()
         NSColor.white.withAlphaComponent(0.14).setFill()
         NSRect(x: left + 24, y: content.minY + 7, width: 1, height: 16).fill()
-        let remaining = max(0, 1 - (uptime - pageOpenedAt) / Self.pageTimeout)
+        var remaining = max(0, 1 - (uptime - pageOpenedAt) / Self.pageTimeout)
+        if reduceMotion { remaining = (remaining * Self.pageTimeout).rounded(.up) / Self.pageTimeout }
         NSColor.white.withAlphaComponent(0.35).setFill()
         NSRect(x: left + 6, y: content.maxY - 2, width: (content.width - 12) * CGFloat(remaining), height: 1).fill()
         markColor(model.name).setFill()
@@ -1076,7 +1330,6 @@ private final class UsageStripView: NSView {
         drawText(model.name, at: NSPoint(x: left + pageContentStart, y: baseline(fonts.name, mid: mid)), font: fonts.name, color: .white)
         var x = left + pageNameEnd(model.name, fonts: fonts)
         x = drawParts(model.lead, x: x, mid: mid, fonts: fonts)
-        let barWidth = max(24, pageBarWidth(model, width: content.width, fonts: fonts))
         drawPageBar(model, in: NSRect(x: x, y: 0, width: barWidth, height: stripHeight), mid: mid)
         drawParts(model.after, x: x + barWidth + 6, mid: mid, fonts: fonts)
         drawRing(key, in: content, uptime: uptime)
@@ -1086,26 +1339,36 @@ private final class UsageStripView: NSView {
         let height: CGFloat = model.key == "grok" ? 8 : 6
         let rect = NSRect(x: frame.minX, y: mid - height / 2, width: frame.width, height: height)
         let radius = height / 2
+        let track = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
         NSColor.white.withAlphaComponent(0.16).setFill()
-        NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+        track.fill()
         let context = NSGraphicsContext.current?.cgContext
         context?.saveGState()
         if model.barDim { context?.setAlpha(0.55) }
         if let pct = model.barPercent, pct > 0 {
-            let fill = NSRect(x: rect.minX, y: rect.minY, width: min(rect.width, max(radius * 2, rect.width * CGFloat(min(100, pct)) / 100)), height: height)
-            let shape = NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius)
-            model.barColor.setFill()
-            shape.fill()
-            if let bot = model.botPercent, bot > 0 {
-                // Grok Bot's share, light blue from the start of the fill, capped at the total.
+            if model.key == "grok" {
+                // In proportion and clipped to the track, so Grok Bot's share reads true against the total.
                 NSGraphicsContext.current?.saveGraphicsState()
-                shape.addClip()
-                let width = rect.width * CGFloat(min(bot, pct)) / 100
-                grokBotBlue.setFill()
-                NSRect(x: rect.minX, y: rect.minY, width: width, height: height).fill()
-                NSColor.black.setFill()
-                NSRect(x: rect.minX + width, y: rect.minY, width: 1.5, height: height).fill()
+                track.addClip()
+                let total = rect.width * CGFloat(min(100, pct)) / 100
+                model.barColor.setFill()
+                NSRect(x: rect.minX, y: rect.minY, width: total, height: height).fill()
+                if let bot = model.botPercent, bot > 0 {
+                    // Grok Bot's share, light blue from the start of the fill, capped at the total.
+                    let width = rect.width * CGFloat(min(bot, pct)) / 100
+                    grokBotBlue.withAlphaComponent(model.botDim && !model.barDim ? 0.55 : 1).setFill()
+                    NSRect(x: rect.minX, y: rect.minY, width: width, height: height).fill()
+                    // A divider only where other products' usage remains visible after the share.
+                    if total - width >= 2 {
+                        NSColor.black.setFill()
+                        NSRect(x: rect.minX + width, y: rect.minY, width: 1.5, height: height).fill()
+                    }
+                }
                 NSGraphicsContext.current?.restoreGraphicsState()
+            } else {
+                let fill = NSRect(x: rect.minX, y: rect.minY, width: min(rect.width, max(radius * 2, rect.width * CGFloat(min(100, pct)) / 100)), height: height)
+                model.barColor.setFill()
+                NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius).fill()
             }
         }
         context?.restoreGState()
@@ -1154,12 +1417,10 @@ private final class UsageStripView: NSView {
         (mid - font.capHeight / 2).rounded()
     }
 
-    @discardableResult
-    private func drawText(_ text: String, at point: NSPoint, font: NSFont, color: NSColor, kern: CGFloat = 0) -> CGFloat {
+    private func drawText(_ text: String, at point: NSPoint, font: NSFont, color: NSColor, kern: CGFloat = 0) {
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color, .kern: kern]
         // Without .usesLineFragmentOrigin the rect origin is the baseline; draw(at:) would use the line's bottom.
         (text as NSString).draw(with: NSRect(origin: point, size: .zero), options: [], attributes: attrs)
-        return ceil((text as NSString).size(withAttributes: attrs).width)
     }
 }
 
@@ -1221,6 +1482,8 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     private var activeSince: TimeInterval?
     #if PROVIDER_TEST
     private var activityTimers: [Timer] = []
+    /// Activity rows that wait for a logged event (`on`), then run `after` seconds later, once.
+    private var testTriggers: [(event: String, provider: String?, detail: String?, after: Double, row: [String: Any])] = []
     #endif
     private var cacheReady = false
     private var inFlight: Set<String> = []
@@ -1251,7 +1514,14 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     private var quietCacheReads = 0
 
     private func event(_ name: String, provider: String = "", detail: String = "") {
+        #if PROVIDER_TEST
+        // Tests time intervals on the monotonic clock and chain gestures on logged events.
+        eventLog.append(["time": Date().timeIntervalSince1970, "uptime": ProcessInfo.processInfo.systemUptime,
+                         "event": name, "provider": provider, "detail": detail])
+        fireTestTriggers(name, provider: provider, detail: detail)
+        #else
         eventLog.append(["time": Date().timeIntervalSince1970, "event": name, "provider": provider, "detail": detail])
+        #endif
     }
     private var resetTimer: Timer?
     private var clockTimer: Timer?
@@ -1389,42 +1659,71 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         guard let data = try? Data(contentsOf: url), let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { fatalError("Invalid activity script") }
         for row in rows {
             guard let after = row["after"] as? Double, after >= 0, after <= 1800 else { fatalError("Invalid activity timing") }
-            let timer = Timer.scheduledTimer(withTimeInterval: max(0.001, after), repeats: false) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self else { return }
-                    if row["wake"] as? Bool == true { self.didWake() }
-                    else if row["manual"] as? Bool == true { self.refresh(reason: "manual") }
-                    else if row["tap"] as? Bool == true { self.tapRefresh(source: "test") }
-                    else if let x = row["tapAt"] as? Double { self.usageView?.tap(at: CGFloat(x), source: "test") }
-                    else if row["reduceMotion"] as? Bool == true { self.usageView?.reduceMotionOverride = true }
-                    else if let name = row["snapshot"] as? String, name.range(of: "^[a-z0-9-]{1,40}$", options: .regularExpression) != nil,
-                            let view = self.usageView {
-                        // Renders the strip at Touch Bar size, on the Touch Bar's black, into the test state folder.
-                        view.frame = NSRect(x: 0, y: 0, width: 621, height: 30)
-                        if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds),
-                           let canvas = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
-                            view.cacheDisplay(in: view.bounds, to: rep)
-                            NSGraphicsContext.saveGraphicsState()
-                            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: canvas)
-                            NSColor.black.setFill()
-                            view.bounds.fill()
-                            rep.draw(in: view.bounds, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: nil)
-                            NSGraphicsContext.restoreGraphicsState()
-                            try? canvas.representation(using: .png, properties: [:])?
-                                .write(to: URL(fileURLWithPath: Runtime.state).appendingPathComponent(name + ".png"))
-                        }
-                        self.event("snapshot", detail: name)
-                    }
-                    else if row["health"] as? Bool == true, let view = self.usageView {
-                        let now = Date().timeIntervalSince1970
-                        self.event("health", detail: usageProviders.map { healthDescription(view[slotKey($0)], now: now) }.joined(separator: " | "))
-                    }
-                    else if row["permission"] as? Bool == true { self.notifications.refreshPermission() }
-                    else if let providers = row["providers"] as? [String], Set(providers).isSubset(of: harnessNames) { self.applyHarness(Set(providers), force: false) }
+            if let on = row["on"] {
+                guard let on = on as? [String: Any], let name = on["event"] as? String else { fatalError("Invalid activity trigger") }
+                testTriggers.append((name, on["provider"] as? String, on["detail"] as? String, after, row))
+                continue
+            }
+            scheduleTestAction(row, after: after)
+        }
+    }
+
+    private func scheduleTestAction(_ row: [String: Any], after: Double) {
+        let timer = Timer.scheduledTimer(withTimeInterval: max(0.001, after), repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.runTestAction(row) }
+        }
+        activityTimers.append(timer)
+    }
+
+    /// A trigger matches its event, and its provider and detail when given (a detail also matches
+    /// a logged detail that continues after a space).
+    private func fireTestTriggers(_ name: String, provider: String, detail: String) {
+        let matched = testTriggers.indices.filter { i in
+            let t = testTriggers[i]
+            return t.event == name && (t.provider == nil || t.provider == provider)
+                && (t.detail.map { detail == $0 || detail.hasPrefix($0 + " ") } ?? true)
+        }
+        for i in matched.reversed() {
+            let trigger = testTriggers.remove(at: i)
+            scheduleTestAction(trigger.row, after: trigger.after)
+        }
+    }
+
+    private func runTestAction(_ row: [String: Any]) {
+        if row["wake"] as? Bool == true { didWake() }
+        else if row["manual"] as? Bool == true { refresh(reason: "manual") }
+        else if row["tap"] as? Bool == true { tapRefresh(source: "test") }
+        else if let x = row["tapAt"] as? Double { usageView?.tap(at: CGFloat(x), source: "test") }
+        else if row["reduceMotion"] as? Bool == true { usageView?.reduceMotionOverride = true }
+        else if let name = row["snapshot"] as? String, name.range(of: "^[a-z0-9-]{1,40}$", options: .regularExpression) != nil,
+                let view = usageView {
+            // Renders the strip at Touch Bar size, on the Touch Bar's black, into the test state folder.
+            view.frame = NSRect(x: 0, y: 0, width: 621, height: 30)
+            let file = URL(fileURLWithPath: Runtime.state).appendingPathComponent(name + ".png")
+            try? FileManager.default.removeItem(at: file)
+            var written = false
+            if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds),
+               let canvas = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                view.cacheDisplay(in: view.bounds, to: rep)
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: canvas)
+                NSColor.black.setFill()
+                view.bounds.fill()
+                rep.draw(in: view.bounds, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: nil)
+                NSGraphicsContext.restoreGraphicsState()
+                if let png = canvas.representation(using: .png, properties: [:]) {
+                    written = (try? png.write(to: file)) != nil
                 }
             }
-            activityTimers.append(timer)
+            // Logged once the PNG is written, with the presentation the shared drawing path used.
+            event(written ? "snapshot" : "snapshot-failed", detail: "\(name) shows=\(view.drawnPresentation)")
         }
+        else if row["health"] as? Bool == true, let view = usageView {
+            let now = Date().timeIntervalSince1970
+            event("health", detail: usageProviders.map { healthDescription(view[slotKey($0)], now: now) }.joined(separator: " | "))
+        }
+        else if row["permission"] as? Bool == true { notifications.refreshPermission() }
+        else if let providers = row["providers"] as? [String], Set(providers).isSubset(of: harnessNames) { applyHarness(Set(providers), force: false) }
     }
     #endif
 
@@ -1460,6 +1759,8 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
 
     private func installTouchBar() {
         let usageView = UsageStripView(frame: .zero)
+        // Off screen until the overlay is first presented.
+        usageView.suspended = true
         wireStrip(usageView)
         self.usageView = usageView
         let usageItem = NSCustomTouchBarItem(identifier: usageID)
@@ -1490,6 +1791,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         guard let bar else { return }
         presentBar(bar, strip: stripID)
         visible = true
+        usageView?.suspended = false
         autoSuppressed = false
         event("present")
         updateClock()
@@ -1504,6 +1806,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         guard let bar else { return }
         dismissBar(bar)
         visible = false
+        usageView?.suspended = true
         autoSuppressed = true
         event("hide")
         updateClock()
@@ -1578,8 +1881,10 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     private func resolveTaps(_ provider: String, row: Provider?, fromCache: Bool = false) {
         for sequence in taps.keys.sorted() {
             guard var requirement = taps[sequence]?.requirements[provider] else { continue }
-            // Grok without a usable sign-in never holds a tap amber while no Grok CLI runs.
-            if provider == "grok", row?.error == "sign_in_required", !activeProviders.contains("grok") {
+            // Grok without a usable sign-in (missing, expired or rejected) never holds a tap amber
+            // while no Grok CLI runs.
+            if provider == "grok", let error = row?.error, ["sign_in_required", "sign_in_expired"].contains(error),
+               !activeProviders.contains("grok") {
                 settleTap(sequence, provider, stale: nil)
                 continue
             }
@@ -1609,10 +1914,13 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
                           !fromCache || finished >= requirement.earliest else { continue }
                 }
             } else if fromCache { continue }
-            // The reader's own manual spacing deferred the request, but the reading is still within
-            // its freshness target: that is what a refresh would show, so the tap ends fresh.
-            if let row, row.deferredBy == "manual_floor",
-               (row.weeklyOnly ? [row.week] : [row.five, row.week]).allSatisfy({ $0.fresh(at: Date().timeIntervalSince1970, interval: row.pollInterval) }) {
+            // The reader's own manual spacing deferred this tap's own request, no server wait is still
+            // running, and the reading is within its freshness target: that is what a refresh would
+            // show, so the tap ends fresh. A tap that joined another reading settles on that reading.
+            let now = Date().timeIntervalSince1970
+            if let row, !requirement.externalAttempt, row.deferredBy == "manual_floor",
+               (row.serverRetryAt?.timeIntervalSince1970 ?? 0) <= now,
+               (row.weeklyOnly ? [row.week] : [row.five, row.week]).allSatisfy({ $0.fresh(at: now, interval: row.pollInterval) }) {
                 settleTap(sequence, provider, stale: nil)
                 continue
             }
@@ -1677,6 +1985,8 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     // Keep the overlay claimed while a harness is running, without cutting native popups short.
     private func reclaimIfCovered() {
         guard let bar else { return }
+        // A native popup over the strip stops its frames until the strip shows again.
+        usageView?.suspended = !bar.isVisible
         if bar.isVisible {
             coveredSince = nil
             return
@@ -1693,6 +2003,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         guard let bar else { return }
         dismissBar(bar)
         visible = false
+        usageView?.suspended = true
         updateClock()
     }
 
@@ -1716,6 +2027,8 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
             slots[key]?.deferredBy = previous.deferredBy
             slots[key]?.deferredUntil = previous.deferredUntil
         }
+        // `Loading` belongs to the app's own in-flight request, which a cache card knows nothing about.
+        for key in slots.keys { slots[key]?.loading = inFlight.contains(key == "week" ? "claude" : key) }
         let resets = view.show(slots)
         (stripItem?.view as? NSButton)?.image = stripGlyph(view.claude.week, view.codex.week)
         armReset(resets)
@@ -1812,6 +2125,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     private func observeCache() {
         guard cacheReady, !observingCache else { cacheObservationPending = true; return }
         observingCache = true
+        let started = Date().timeIntervalSince1970
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let slots = Self.readSlots(provider: "all", reason: "automatic", cacheOnly: true)
             DispatchQueue.main.async {
@@ -1831,6 +2145,10 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
                     } else {
                         self.quietCacheReads += 1
                     }
+                    #if PROVIDER_TEST
+                    // Every applied re-read, quiet or not, so a test knows one began after its write landed.
+                    self.event("cache-read", detail: "started=\(started)")
+                    #endif
                 }
                 if self.cacheObservationPending {
                     self.cacheObservationPending = false
@@ -2090,19 +2408,22 @@ extension Agent {
             let rects = tileRects(NSRect(x: 0, y: 0, width: width, height: stripHeight))
             let tiles: [[String: Any]] = tileKeys.map { key in
                 let model = tileModel(key, providers[key]!, rect: rects[key]!, now: now, fonts: fonts)
-                return ["key": key, "x": Double(model.rect.minX), "width": Double(model.rect.width), "level": model.level,
+                return ["key": key, "name": model.name, "x": Double(model.rect.minX), "y": Double(model.rect.minY),
+                        "width": Double(model.rect.width), "height": Double(model.rect.height), "level": model.level,
                         "name_shown": model.nameShown, "empty": model.empty?.text as Any? ?? NSNull(),
+                        "empty_tone": model.empty?.tone as Any? ?? NSNull(),
                         "left": parts(model.left), "right": parts(model.right),
                         "left_tones": tones(model.left), "right_tones": tones(model.right),
                         "fill": model.fill as Any? ?? NSNull(), "notch": model.notch as Any? ?? NSNull(), "stale": model.stale,
-                        "fits": model.nameEnd + partsWidth(model.left, fonts) + 8 + partsWidth(model.right, fonts) + 8 <= model.rect.maxX + 0.001]
+                        "fits": model.fits]
             }
             var result: [String: Any] = ["case": row["case"]!, "tiles": tiles]
             if let key = row["page"] as? String, let provider = providers[key] {
                 let page = pageModel(key, provider, width: width, now: now, fonts: fonts)
                 result["page"] = ["key": key, "texts": page.texts, "lead": parts(page.lead), "after": parts(page.after),
                                   "after_tones": tones(page.after), "bar": page.barPercent as Any? ?? NSNull(),
-                                  "bot": page.botPercent as Any? ?? NSNull(), "bar_dim": page.barDim,
+                                  "bot": page.botPercent as Any? ?? NSNull(), "bar_dim": page.barDim, "bot_dim": page.botDim,
+                                  "hidden_products": page.hiddenProducts,
                                   "bar_width": Double(pageBarWidth(page, width: width, fonts: fonts))]
             }
             results.append(result)
