@@ -30,7 +30,7 @@ cd Touchbar-UsageMaxxing
 ./install.sh
 ```
 
-`install.sh` builds the app into `~/Applications/UsageTouchBar.app`, ad-hoc signs it, and registers a LaunchAgent (`local.agents.usagetouchbar`) that runs a small launcher inside the app (`Contents/Library/LoginItems/UsageTouchBarLauncher.app`) at login. The launcher watches for Claude, Codex and Grok work, opens the app when work starts, and reopens it after a crash (at most three times a minute). The app ships its own copy of the reader (`statusline/statusline.sh`, in `Contents/Resources`), so moving or deleting this folder does not affect it; run `./install.sh` again to update. `./install.sh --uninstall` removes the app and the agent.
+`install.sh` builds the app into `~/Applications/UsageTouchBar.app`, ad-hoc signs it, and registers a LaunchAgent (`local.agents.usagetouchbar`) that runs a small launcher inside the app (`Contents/Library/LoginItems/UsageTouchBarLauncher.app`) at login. The launcher watches for Claude, Codex and Grok work, opens the app when work starts, and reopens it after a crash: after three tries without the app staying up for a minute (each reopen is a try, and so is an open that fails or times out) it stops, and tries again only when Claude, Codex or Grok work starts at least 10 minutes later (or when you open it yourself or log in again). The app ships its own copy of the reader (`statusline/statusline.sh`, in `Contents/Resources`), so moving or deleting this folder does not affect it; run `./install.sh` again to update. `./install.sh --uninstall` removes the app and the agent.
 
 **Quit** closes the app and keeps it closed while the sessions already open keep running, across wake and launcher restarts. A newly started desktop app or CLI session opens it again, as does opening `UsageTouchBar.app` yourself (Finder, Spotlight or `open`). To clear the strip for a moment without quitting, use **Hide Touch Bar overlay** from the `Usage` menu. To get banners, click the notifications item in the same menu; if notifications were declined earlier, it opens System Settings → Notifications.
 
@@ -46,7 +46,7 @@ The reader (`statusline/statusline.sh`) asks each provider's own usage endpoint 
 
 The Touch Bar's requests go only to `api.anthropic.com`, `platform.claude.com` (renewal), `chatgpt.com` and `cli-chat-proxy.grok.com` (Grok weekly usage). The Grok CLI statusline also asks `grok.com/rest/subscriptions` (plan details) with the Grok sign-in. Tokens are never printed or logged. Reset times are shown in the Mac's time zone.
 
-For diagnosing throttling, the reader keeps a small request log per provider in `~/Library/Application Support/UsageTouchBar/cache/` (`statusline-<provider>-requests.jsonl`, at most about 4 MB each, oldest half dropped): the time, caller (Touch Bar or terminal), result, HTTP status, which kind of sign-in was used and the reading's age. It holds no tokens, account IDs or response bodies and never leaves the Mac.
+For diagnosing throttling, the reader keeps a small request log per provider in `~/Library/Application Support/UsageTouchBar/cache/` (`statusline-<provider>-requests.jsonl`, rotated to a `.1` file at about 2 MB, keeping one older file): the time, caller (Touch Bar or terminal), result, HTTP status, which kind of sign-in was used and the reading's age. It holds no tokens, account IDs or response bodies and never leaves the Mac.
 
 ### Claude sign-in renewal (opt-in)
 

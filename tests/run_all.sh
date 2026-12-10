@@ -24,5 +24,6 @@ run test_reader_windows.py --script "$READER" --out "${USAGE_TEST_ROOT}/out/wind
 run test_throttle.py --script "$READER" --out "${USAGE_TEST_ROOT}/out/throttle"
 run test_request_log.py --script "$READER" --out "${USAGE_TEST_ROOT}/out/request-log"
 run test_app_rules.py --app "${USAGE_TEST_ROOT}/UsageVerification.app" --out "${USAGE_TEST_ROOT}/out/app-rules"
+run test_lifecycle_rules.py --app "${USAGE_TEST_ROOT}/UsageVerification.app" --out "${USAGE_TEST_ROOT}/out/lifecycle"
 (( failed )) && { print -u2 'Some tests failed.'; exit 1 }
 print 'All tests passed.'

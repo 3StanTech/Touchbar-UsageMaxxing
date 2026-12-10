@@ -71,8 +71,25 @@ for row, (schedule, eligible) in zip(actual or [], expected):
     ok = ok and row['schedules'] == schedule and row['eligible'] == eligible
 check(f'limit notification rules ({len(cases)} cases)', ok, r.stderr or actual)
 (OUT / 'notification-rules/rules-ledger.json').write_text('{corrupt')
-r, _ = run('notification-rules', {'cases': cases}, 'notification-rules')
-check('corrupt notification ledger fails closed', r.returncode != 0, r.returncode)
+r, repaired = run('notification-rules', {'cases': cases}, 'notification-rules')
+aside = sorted((OUT / 'notification-rules').glob('rules-ledger.json.corrupt-*'))
+outcome = lambda rows: [(row['case'], row['eligible'], row['schedules']) for row in rows or []]
+check('corrupt notification ledger is moved aside and replaced',
+      repaired is not None and actual is not None and len(aside) == 1 and aside[0].read_text() == '{corrupt'
+      and repaired[0].get('repaired') == aside[0].name and outcome(repaired) == outcome(actual), r.stderr or repaired)
+# A second repair in the same second as an earlier copy (a quick restart) must not collide with
+# it. Every seconds-only name the repair could pick around now is taken already, so a name without
+# the random part would fail whatever the clock does.
+import time as _time
+taken = {f'rules-ledger.json.corrupt-{int(_time.time()) + d}': f'{{earlier {d}' for d in range(-2, 30)}
+for name, body in taken.items(): (OUT / 'notification-rules' / name).write_text(body)
+(OUT / 'notification-rules/rules-ledger.json').write_text('{corrupt again')
+r, again = run('notification-rules', {'cases': cases}, 'notification-rules')
+asides = {f.name: f.read_text() for f in (OUT / 'notification-rules').glob('rules-ledger.json.corrupt-*')}
+check('a repeated repair in the same second does not collide with an earlier copy',
+      again is not None and asides.get(again[0].get('repaired')) == '{corrupt again' and again[0].get('repaired') not in taken
+      and all(asides.get(name) == body for name, body in taken.items()) and outcome(again) == outcome(actual),
+      r.stderr or again)
 legacy_id = f'usage-limit.claude.five_hour.{int(reset)}'
 old_schedule = now - 30
 legacy_cases = [
