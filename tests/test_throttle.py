@@ -323,15 +323,21 @@ def fast(root):
         f.sequence['claude'] = [{'status': 429, 'retry': 0}]; f.advance(age=1000); expire_gates(f); f.command('claude'); m = meta(f)
         assert (m['rate_limit_failures'], m['recovery_hold']) == (5, 10), m
         checks.append('level 5 -> 4 (both 900 s) is not a probe: a refusal there keeps hold')
-        # Metadata from the earlier ladder mid-episode: the next request still waits the new spacing.
-        f.reset(); f.sequence['claude'] = [{'status': 429, 'retry': 0}]; f.command('claude')
-        cp = f.cache / 'statusline-claude-weekly.json'; d = json.loads(cp.read_text()); refused = time.time() - 70
-        d.update(error_at=refused, retry_at=refused + 60); cp.write_text(json.dumps(d))
-        m = meta(f); [m.pop(k, None) for k in ('recovery_hold', 'recovery_probe')]; m.update(recovery_next_at=refused + 60, next_attempt_at=refused + 60)
-        meta_path(f).write_text(json.dumps(m))
-        q = f.command('claude')['week']['request']
-        assert not q['attempted'] and len(reqs(f)) == 1 and near(q['deferred_until'] or 0, refused + 120, 1), q
-        checks.append('a level-1 refusal recorded under the old 60 s spacing still waits 120 s after the upgrade')
+        # Metadata from the earlier ladder mid-episode: the next request still waits the new spacing,
+        # whether the refusal reached the card or only the attempt history (card lock busy).
+        for on_card in (True, False):
+            f.reset(); f.sequence['claude'] = [{'status': 429, 'retry': 0}]; f.command('claude')
+            cp = f.cache / 'statusline-claude-weekly.json'; d = json.loads(cp.read_text()); refused = time.time() - 70
+            if on_card: d.update(error_at=refused, retry_at=refused + 60)
+            else: [d.pop(k, None) for k in ('error', 'error_at', 'retry_at')]
+            cp.write_text(json.dumps(d))
+            m = meta(f); [m.pop(k, None) for k in ('recovery_hold', 'recovery_probe')]
+            m.update(recovery_next_at=refused + 60, next_attempt_at=refused + 60, last_attempt_started_at=refused)
+            for a in m['attempts']: a.update(started_at=refused, completed_at=refused)
+            meta_path(f).write_text(json.dumps(m))
+            q = f.command('claude')['week']['request']
+            assert not q['attempted'] and len(reqs(f)) == 1 and near(q['deferred_until'] or 0, refused + 120, 1), (on_card, q)
+        checks.append('a level-1 refusal recorded under the old 60 s spacing (on the card, or only in the attempt history) still waits 120 s after the upgrade')
         # A refused tap at the target waits the target the gate used, not an older persisted one.
         f.reset(); f.command('claude')
         seed(f, poll_interval_seconds=30, recovery_state='recovering', rate_limit_failures=0, recovery_successes=3, recovery_probe=True,
@@ -391,7 +397,7 @@ def s5(root):
         assert len(refused) <= 6, [(r['attempt'], r['level'], r['hold']) for r in refused]
         assert refused and refused[0]['attempt'] == 1 and all(r['probe'] for r in refused[1:]), refused
         assert max(r['hold_after'] for r in first) == 120, first[-1]
-        accepted = [r['clock'] for r in first if r['outcome'] == 'accepted']
+        accepted = [0.0] + [r['clock'] for r in first if r['outcome'] == 'accepted']  # from the seed reading
         gaps = [b - a for a, b in zip(accepted, accepted[1:])]  # between readings, refusals included
         assert max(gaps) <= 300, max(gaps)
         # The endpoint relaxes: within the next `hold` successes the reader is back at the target, then exits.

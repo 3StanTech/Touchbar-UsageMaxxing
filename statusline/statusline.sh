@@ -96,6 +96,7 @@ OS_READS_FILE = None  # test mode only, set once the whole test config is valida
 CALLER = "touchbar"  # "statusline" for terminal status lines (any non-slots format)
 REQUEST_LOG_MAX_BYTES = 2_000_000
 PACE_TARGET = {}  # provider -> the 30/60 s target this run's gate used
+GROK_ACQUIRED = {}  # the sign-in binding this run acquired Grok for (read back after the stamp)
 DESKTOP_PENDING = [False]  # a cache-only read saw a Desktop change it could not merge (lock busy)
 # The app bundles this reader; the app and terminal status lines share this cache.
 PRODUCTION_CACHE = Path.home() / "Library/Application Support/UsageTouchBar/cache"
@@ -520,6 +521,11 @@ def grok_weekly_snapshot(home: Path, *, terminal: bool = False, trigger: str = "
     stamp), so the card the app gets is never older than the stamp it records."""
     token, expiry = grok_sign_in(home)
     binding = grok_credential_binding(token)
+    if acquire:
+        GROK_ACQUIRED["binding"] = binding
+    elif "binding" in GROK_ACQUIRED:
+        # The read-back judges a sign-in change against the sign-in this run acquired for.
+        binding = GROK_ACQUIRED["binding"]
     eligible = token is not None and grok_token_eligible(expiry, terminal=terminal)
     path = grok_cache_path()
     cached = read_json(path) or {}
@@ -648,6 +654,8 @@ def record_fetch_error(path: Path, error: str, wait: int, started_at: float, ser
     current = read_json(path) or {}
     if error == "rate_limited" and path.name == "statusline-claude-weekly.json":
         manual = REFRESH_REASON == "manual"
+        # The card after this refusal reports the target this run's gate used.
+        if "claude" in PACE_TARGET: meta["poll_interval_seconds"] = PACE_TARGET["claude"]
         tally_throttle(meta, manual)
         if manual and recovering(meta):
             # D22: a refused tap inside an episode does not raise the level, change the
@@ -659,6 +667,7 @@ def record_fetch_error(path: Path, error: str, wait: int, started_at: float, ser
             wait = max(wait, recovery_spacing(level, PACE_TARGET.get("claude", pace_target(meta))))
         else:
             failures = min(5, max(0, int(number(meta.get("rate_limit_failures")))) + 1)
+            meta["recovery_hold"] = recovery_hold(meta)  # marks the metadata as the learned pace's
             if meta.get("recovery_probe") is True:
                 # The faster pace was refused before it proved itself: wait twice as many
                 # successes before the next try (the learned limit, kept across episodes).
@@ -1189,7 +1198,8 @@ def normalize_recovery(meta, cached):
     # Reconstruct from real persisted evidence, never from each cache read's time.
     # A refusal's own deadline is already set; one recorded under the earlier ladder still waits
     # the current spacing.
-    evidence = max(number(cached.get("error_at")), number(cached.get("fetched_at")))
+    refused = [number(a.get("completed_at")) for a in recorded_attempts(meta) if a.get("http_status") == 429] if legacy else []
+    evidence = max([number(cached.get("error_at")), number(cached.get("fetched_at"))] + refused)
     if cached.get("error") != "rate_limited" or legacy:
         meta["recovery_next_at"] = max(number(meta.get("recovery_next_at")), evidence + recovery_spacing(level, pace_target(meta)))
     return meta

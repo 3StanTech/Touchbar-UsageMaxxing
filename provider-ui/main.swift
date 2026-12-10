@@ -1495,6 +1495,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     private var windowGated = 0
     private var windowLaunched = 0
     private var freshnessTimer: Timer?
+    private var desktopRetries = 0
     private var notifications = UsageNotifications(ledgerURL: Runtime.ledger)
     private var notificationItem: NSMenuItem?
     private var visible = false
@@ -2061,8 +2062,10 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         updateClock()
     }
 
-    private func applySlots(_ slots: [String: Provider]) {
-        guard let view = usageView else { return }
+    /// Shows reader cards and returns the slot keys it applied (an older card than the one shown is dropped).
+    @discardableResult
+    private func applySlots(_ slots: [String: Provider]) -> Set<String> {
+        guard let view = usageView else { return [] }
         var slots = slots.filter { key, row in
             let previous = view[key]
             guard let readAt = row.readAt, let prior = previous.readAt else { return true }
@@ -2092,6 +2095,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         evaluateWarnings()
         updateHealth()
         armFreshness()
+        return Set(slots.keys)
     }
 
     /// The strip and the menu turn a reading stale at its freshness boundary (pace + 5 s, at most
@@ -2105,14 +2109,15 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
             row.windows.compactMap { $0.1.fetchedAt?.timeIntervalSince1970 }.map { $0 + freshLimit(row.pollInterval) + 0.01 }
         }
         guard let next = boundaries.filter({ $0 > now }).min() else { return }
-        let timer = Timer.scheduledTimer(withTimeInterval: next - now, repeats: false) { [weak self] _ in
+        let timer = Timer(timeInterval: next - now, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 self?.usageView?.needsDisplay = true
                 self?.updateHealth()
                 self?.armFreshness()
             }
         }
-        timer.tolerance = 0.5
+        timer.tolerance = 0.1
+        RunLoop.main.add(timer, forMode: .common)  // also during menu tracking
         freshnessTimer = timer
     }
 
@@ -2193,15 +2198,27 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         return DesktopStamp(inode: inode, modified: modified, bytes: bytes)
     }
 
-    /// Records what a reader run's cards reflect. A single-provider run covers only that provider's
-    /// files: the others keep the metadata of the run that last applied them, so a write by another
-    /// process to them during this run still differs and is re-read.
-    private func recordStamp(_ stamp: [String: String]?, provider: String) {
+    /// Records what the shown cards reflect: a run's metadata for the files of the providers whose
+    /// cards were applied (and, for an all-provider read, files no provider owns). Other files keep
+    /// the metadata of the run that last applied them, so a write to them that this run did not show
+    /// still differs and is re-read.
+    private func recordStamp(_ stamp: [String: String]?, applied slots: Set<String>, unowned: Bool) {
         guard let stamp else { return }
-        guard provider != "all" else { appliedCacheStamp = stamp; return }
-        var merged = (appliedCacheStamp ?? [:]).filter { Self.stampOwner($0.key) != provider }
-        for (name, value) in stamp where Self.stampOwner(name) == provider { merged[name] = value }
+        let owners = Set(usageProviders.filter { slots.contains(slotKey($0)) })
+        let covered = { (name: String) in Self.stampOwner(name).map { owners.contains($0) } ?? unowned }
+        var merged = (appliedCacheStamp ?? [:]).filter { !covered($0.key) }
+        for (name, value) in stamp where covered(name) { merged[name] = value }
         appliedCacheStamp = merged
+    }
+
+    /// A Desktop change the reader could not merge (or a forced read that failed) is retried a few
+    /// times 2 s apart; after that the force stays for the next folder event or minute tick.
+    private func retryDesktop(_ output: ReaderOutput?, forced: Bool) {
+        guard output?.desktopPending == true || (forced && output == nil) else { desktopRetries = 0; return }
+        forceCacheRead = true
+        guard desktopRetries < 5 else { return }
+        desktopRetries += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.debounceCacheObservation() }
     }
 
     private func countLaunch() {
@@ -2268,7 +2285,9 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
             let busy = inFlight
             let others = { (stamp: [String: String]) in stamp.filter { !busy.contains(Self.stampOwner($0.key) ?? "") } }
             let forced = forceCacheRead && !busy.contains("claude")
-            guard let applied = appliedCacheStamp, forced || others(current) != others(applied) else { return }
+            if !forced {
+                guard let applied = appliedCacheStamp, others(current) != others(applied) else { return }
+            }
         } else if !forceCacheRead, let applied = appliedCacheStamp, current == applied {
             gatedLaunches += 1
             windowGated += 1
@@ -2291,17 +2310,11 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.observingCache = false
-                self.recordStamp(output?.stamp, provider: "all")
-                // A Desktop change this read could not merge (or a forced read that failed) is retried
-                // shortly; the folder may not change again to wake the gate.
-                if output?.desktopPending == true || (forced && output == nil) {
-                    self.forceCacheRead = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.debounceCacheObservation() }
-                }
+                self.retryDesktop(output, forced: forced)
                 if let slots = output?.slots {
                     let now = Date().timeIntervalSince1970
                     let before = self.usageView?.displaySignature(now: now)
-                    self.applySlots(slots)
+                    self.recordStamp(output?.stamp, applied: self.applySlots(slots), unowned: true)
                     for provider in usageProviders {
                         self.resolveTaps(provider, row: self.usageView?[slotKey(provider)], fromCache: true)
                     }
@@ -2334,8 +2347,11 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
             let output = Self.readSlots(provider: "all", reason: "automatic", cacheOnly: true)
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.recordStamp(output?.stamp, provider: "all")
-                if let slots = output?.slots { self.applySlots(slots); self.event("cache-render") }
+                self.retryDesktop(output, forced: false)
+                if let slots = output?.slots {
+                    self.recordStamp(output?.stamp, applied: self.applySlots(slots), unowned: true)
+                    self.event("cache-render")
+                }
                 self.cacheReady = true
                 if self.cacheObservationPending {
                     self.cacheObservationPending = false
@@ -2382,13 +2398,14 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.inFlight.remove(provider)
-                self.recordStamp(output?.stamp, provider: provider)
                 self.runningReason.removeValue(forKey: provider)
                 self.runningStarted.removeValue(forKey: provider)
                 self.usageView?[slotKey(provider)].loading = false
                 self.usageView?.needsDisplay = true
                 if let slots {
-                    self.applySlots(slots)
+                    // Only this provider's files: the run made no reading of the others.
+                    let applied = self.applySlots(slots).intersection([slotKey(provider)])
+                    self.recordStamp(output?.stamp, applied: applied, unowned: false)
                     let key = slotKey(provider)
                     let row = provider == "grok" ? self.usageView?[key] : slots[key]
                     // The tap joined Swift's reader process. If it made no
