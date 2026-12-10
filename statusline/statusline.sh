@@ -1088,8 +1088,12 @@ def provider_deadline(snap, meta, interval):
     return max(due, number(snap.get("retry_at")), number(meta.get("server_retry_at")), number(meta.get("recovery_next_at")))
 
 
-def merge_acquisition(path, fresh, started):
+def merge_acquisition(path, fresh, started, still_bound=None):
+    """Merge a fetched snapshot under the cache lock. `still_bound`, when given,
+    runs under that lock; a false answer merges nothing and returns None."""
     with cache_lock(path):
+        if still_bound is not None and not still_bound():
+            return None
         current = read_json(path) or {}
         binding = fresh.get("active_account")
         for window, pct_key, end_key in WINDOW_FIELDS:
@@ -1771,6 +1775,17 @@ def desktop_stamp() -> dict:
             "sign_in": keychain_stamp() + ([] if TEST_CONFIG is not None else [file_stamp(claude_home() / ".credentials.json")])}
 
 
+def identity_stamp() -> dict:
+    """The part of the Desktop stamp that can mean another account: Desktop's
+    config, the terminal sign-in, and whether Desktop's history exists (its
+    presence decides which identity counts), not the samples appended to it."""
+    stamp = desktop_stamp()
+    history, _ = desktop_files()
+    # The same regular-file test the identity resolver uses.
+    stamp["history"] = history is not None and history.is_file()
+    return stamp
+
+
 def desktop_stamp_path() -> Path:
     return cache_file("statusline-claude-desktop-stamp.json")
 
@@ -2152,6 +2167,7 @@ def fetch_claude_weekly() -> dict | None:
     if not snap:
         record_fetch_error(path, "network_error" if code is None else "usage_unavailable", 60, started_at)
         return None
+    identity = identity_stamp()
     observe_desktop(path)
     current_account = CLAUDE_ACTIVE_ACCOUNT
     if ((active_account and current_account != active_account)
@@ -2162,7 +2178,20 @@ def fetch_claude_weekly() -> dict | None:
     ATTEMPT["complete_acquisition"] = all(window_fresh(snap, w, 60) for w, _, _ in WINDOW_FIELDS)
     snap["source"] = "usage_api"
     snap["credential_source"] = source
-    return merge_acquisition(path, snap, started_at)
+    # A sign-in or Desktop account change after the check above must not merge
+    # this response for the account that left. Identity is re-read outside the
+    # cache lock; under it only the file stamp is compared.
+    for _ in range(3):
+        latest = identity_stamp()
+        if latest != identity:
+            if claude_desktop_context()[2] != current_account:
+                break
+            identity = latest
+        merged = merge_acquisition(path, snap, started_at, lambda seen=identity: identity_stamp() == seen)
+        if merged is not None:
+            return merged
+    record_fetch_error(path, "account_mismatch", 120, started_at)
+    return None
 
 
 def claude_weekly_snapshot(trigger: str) -> dict | None:

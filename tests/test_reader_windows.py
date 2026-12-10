@@ -393,6 +393,56 @@ def claude_account_continuity():
         f.close()
 
 
+def claude_switch_before_merge():
+    """A sign-in switch after the post-request account check, before the merge takes
+    the cache lock, merges nothing for the account that left; an unchanged account
+    whose files were rewritten still merges."""
+    f = Fixture(SCRIPT, OUT, 'claude-switch-before-merge')
+    path = f.cache / 'statusline-claude-weekly.json'
+    try:
+        claude_cli_only(f)
+        f.enable_desktop()
+        active = f.cfg['claude_credentials'][0]
+        alternate = {
+            'accessToken': 'synthetic-alternate',
+            'accountUuid': '12345678-0000-4000-8000-000000000098',
+            'organizationUuid': '12345678-0000-4000-8000-000000000099',
+        }
+        for late, merges in (([alternate], False), ([active], True)):
+            f.reset()
+            f.cfg.update(claude_desktop_account=active['accountUuid'], claude_credentials=[active])
+            f.config.write_text(json.dumps(f.cfg))
+            f.command('claude')
+            f.advance('claude', age=63)
+            before = json.loads(path.read_text())
+            reader = runpy.run_path(str(SCRIPT))
+            namespace = reader['fetch_claude_weekly'].__globals__
+            # The same test-mode globals the CLI sets, so the request goes to the fixture.
+            namespace.update(TEST_CONFIG=json.loads(f.config.read_text()), TEST_CONFIG_PATH=f.config,
+                             CLAUDE_USAGE_URL=f.cfg['claude_url'], CLAUDE_ACTIVE_ACCOUNT=before['active_account'])
+            observe = namespace['observe_desktop']
+
+            def observe_then_switch(target, stamp=None, late=late):
+                observe(target, stamp)
+                f.cfg.update(claude_credentials=late, claude_desktop_account=late[0]['accountUuid'])
+                f.config.write_text(json.dumps(f.cfg))
+
+            namespace['observe_desktop'] = observe_then_switch
+            f.sequence['claude'] = [{'rows': (96, 99)}]
+            merged = namespace['fetch_claude_weekly']()
+            after = json.loads(path.read_text())
+            assert f.count['claude'] == 2, (f.count, namespace['ATTEMPT'])
+            if merges:
+                assert merged and after['five_hour_percent'] == 96 and after.get('error') is None, after
+            else:
+                assert merged is None and after['error'] == 'account_mismatch', after
+                for key in ('five_hour_percent', 'percent', 'five_hour_fetched_at', 'active_account'):
+                    assert after.get(key) == before.get(key), (key, before.get(key), after.get(key))
+        passed('S1: a sign-in switch just before the merge keeps the departed account\'s response out')
+    finally:
+        f.close()
+
+
 def claude_desktop_stamp_and_deferral():
     """Cache-only reads observe Desktop only after its files change, keep the account
     binding when they skip, and a fresh account-matched Desktop sample with a known
@@ -530,6 +580,7 @@ if __name__ == '__main__':
     try:
         windows()
         claude_account_continuity()
+        claude_switch_before_merge()
         claude_desktop_stamp_and_deferral()
         claude_desktop_process_layout()
     except AssertionError as exc:
