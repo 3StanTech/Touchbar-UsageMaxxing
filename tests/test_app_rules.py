@@ -428,6 +428,10 @@ strip_cases = {
 }
 page_cases = {
     'codex page': ('codex', typical),
+    'claude page': ('claude', typical),
+    # Recovering at 120 s: a 100 s old reading is as new as the reader is allowed, so not stale.
+    'claude page at pace 120': ('claude', variant(week=tcard('Claude', window(51, age=100, reset=now + 51 * 60 + 30),
+                                                             window(30, age=100, reset=WEEK_RESET), poll_interval_seconds=120))),
     'grok page with Grok Bot': ('grok', variant(grok=grok_with(products([('GrokBot', 1.0), ('GrokBuild', 3.0)], 1.0)))),
     'grok page without a Grok Bot row': ('grok', variant(grok=grok_with(products([('GrokBuild', 3.0)], 0.0)))),
     'grok page with no products': ('grok', variant(grok=grok_with(products([], 0.0)))),
@@ -546,6 +550,16 @@ check('Codex page shows both resets at the fixture times',
       and p['texts'][-1] == 'resets ' + time.strftime('%a %b ', time.localtime(codex_card['seven_day']['resets_at']))
       + str(time.localtime(codex_card['seven_day']['resets_at']).tm_mday) + ', ' + clock(codex_card['seven_day']['resets_at'])
       and p['bar'] == 17 and p['bar_width'] > 60, p)
+claude_card = typical['week']
+p = page('claude page')
+check('S6: Claude page mirrors Codex: 5H segments, percent, reset clock and countdown, 7D bar and weekly reset date',
+      p != {} and p['lead'][:3] == ['5H', '[segments]', '51%'] and 'resets ' + clock(claude_card['five_hour']['resets_at']) in p['texts']
+      and '(51m)' in p['texts'] and p['lead'][-1] == '7D' and p['bar'] == 30 and p['after'][0] == '30%'
+      and p['texts'][-1] == 'resets ' + time.strftime('%a %b ', time.localtime(WEEK_RESET)) + str(time.localtime(WEEK_RESET).tm_mday)
+      + ', ' + clock(WEEK_RESET) and p['bar_width'] > 60, p)
+p = page('claude page at pace 120')
+check('S6: Claude page at pace 120 shows a 100 s old reading undimmed, with no age',
+      p != {} and not p['bar_dim'] and not any(x.startswith('↻') for x in p['texts']), p)
 p = page('grok page with Grok Bot')
 check('Grok page: fresh Grok Bot share inside the fill and other products after it',
       p != {} and 'Grok Bot 1%' in p['texts'] and '  ·  Build 3%' in p['texts'] and p['bot'] == 1.0 and p['bar'] == 18
@@ -686,6 +700,47 @@ check("each snapshot shows what was on screen when it was taken",
       and shots.get("page-codex", (0, ""))[1].endswith(" shows=page:codex") and codex_open < shots["page-codex"][0] < codex_close
       and shots.get("page-grok", (0, ""))[1].endswith(" shows=page:grok") and grok_open < shots["page-grok"][0] < grok_close,
       {"shots": shots, "files": sorted(x.name for x in state.glob("*.png"))})
+
+
+# S6: the Claude tile splits at the exact middle of the rect it is drawn in: left refreshes all three,
+# right opens the Claude page (quiet Claude-only refresh, returns on a tap or after 6 s).
+claude_tile = tiles('typical').get('claude', {})
+mid = claude_tile.get('x', 0) + claude_tile.get('width', 0) / 2
+
+
+def seeded_tiles(fixture):
+    seed_tiles(fixture)
+    fixture.command("all")
+
+
+_, state, events = launch("claude-split", [
+    {"after": 0.01, "providers": []},
+    {"after": 1.0, "tapAt": mid - 1},
+    after("tap-feedback", 0.6, {"tapAt": mid}),
+    after("page-open", 0.7, {"snapshot": "page-claude"}, provider="claude"),
+    after("snapshot", 0.1, {"tapAt": mid - 1}, detail="page-claude"),
+    after("page-close", 0.7, {"tapAt": claude_tile.get('x', 0) + claude_tile.get('width', 0) - 1}, provider="claude", detail="tap"),
+], lambda rows, _: any(r["event"] == "page-close" and r["detail"] == "timeout" for r in rows), timeout=30, prepare=seeded_tiles)
+tap = index(events, "tap")
+opened = index(events, "page-open", "claude")
+closed = index(events, "page-close", "claude", "tap")
+reopened = index(events, "page-open", "claude", start=(closed or 0) + 1)
+timed_out = index(events, "page-close", "claude", "timeout")
+ok = claude_tile != {} and None not in (tap, opened, closed, reopened, timed_out) and tap < opened < closed < reopened < timed_out
+left = events[tap:opened] if ok else []
+check("S6: a tap 1 pt left of the Claude tile's middle refreshes all three and opens no page",
+      ok and {r["provider"] for r in left if r["event"] == "refresh-start" and r["detail"] == "manual"} == {"claude", "codex", "grok"}
+      and not any(r["event"] == "page-open" for r in left), [(r["event"], r["provider"], r["detail"]) for r in events])
+on_page = events[opened:closed] if ok else []
+shot = next((r["detail"] for r in on_page if r["event"] == "snapshot"), "")
+check("S6: a tap at the exact middle opens the Claude page and refreshes only Claude",
+      ok and events[opened]["detail"] == "tap" and {r["provider"] for r in on_page if r["event"] == "refresh-start"} == {"claude"}
+      and shot.startswith("page-claude ") and shot.endswith(" shows=page:claude") and (state / "page-claude.png").is_file(),
+      [(r["event"], r["provider"], r["detail"]) for r in on_page])
+check("S6: on the Claude page any tap returns (even on the refresh half), and without one it returns after 6 s",
+      ok and not any(r["event"] == "refresh-start" and r["detail"] == "manual" and r["provider"] != "claude" for r in events[opened:reopened])
+      and 5.95 <= events[timed_out]["uptime"] - events[reopened]["uptime"] <= 6.5,
+      events[timed_out] if ok else [(r["event"], r["provider"], r["detail"]) for r in events])
 
 
 # A tap while the reader's manual floor holds settles fresh when the readings are still fresh.

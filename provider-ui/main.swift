@@ -722,7 +722,7 @@ private func pageModel(_ key: String, _ provider: Provider, width: CGFloat, now:
         TilePart(text: "resets " + resetDateFormatter.string(from: Date(timeIntervalSince1970: $0)), style: .time, color: .white, tone: "white")
     }
     if !provider.weeklyOnly {
-        // Codex: both resets as clock times.
+        // Claude and Codex: both resets as clock times.
         let five = provider.five
         let fiveAge = windowAgeLabel(five, interval: provider.pollInterval, now: now)
         page.lead = [TilePart(text: "5H", style: .label, color: faintWhite, tone: "faint", gap: 6),
@@ -1090,23 +1090,29 @@ private final class UsageStripView: NSView {
         bounds.contains(point) ? self : nil
     }
 
-    /// The tile under `x`; a tap in a gap goes to the nearer tile.
-    func tile(at x: CGFloat) -> String {
+    /// What a tap at `x` does: the tile under it, and for Claude which half. A tap in a gap goes to
+    /// the nearer tile. Claude splits at the exact middle of the rect it is drawn in, with no marker:
+    /// the left half (`claude-refresh`) refreshes everything, the right half (`claude-page`) opens its page.
+    func tapTarget(at x: CGFloat) -> String {
         let rects = tileRects(content)
-        return tileKeys.min { a, b in
+        let key = tileKeys.min { a, b in
             let ra = rects[a]!, rb = rects[b]!
             return max(ra.minX - x, x - ra.maxX, 0) < max(rb.minX - x, x - rb.maxX, 0)
         } ?? "claude"
+        guard key == "claude" else { return key }
+        return x < rects["claude"]!.midX ? "claude-refresh" : "claude-page"
     }
 
     func tap(at x: CGFloat, source: String) {
-        let key = tile(at: x)
-        if let t = transition, !t.opening, t.key != key {
+        let target = tapTarget(at: x)
+        // The page a target opens; the Claude refresh half opens none.
+        let opens = target == "claude-page" ? "claude" : (target == "claude-refresh" ? nil : target)
+        if let t = transition, !t.opening, t.key != opens {
             // The page still covers the tiles while it collapses; the tap lands once they are back.
-            queuedTap = (key, source)
+            queuedTap = (target, source)
             return
         }
-        onTap?(key, source)
+        onTap?(target, source)
     }
 
     override func touchesBegan(with event: NSEvent) {
@@ -1843,17 +1849,19 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         notifications.requestPermission()
     }
 
-    // On the strip: Claude refreshes everything; Codex and Grok open their page. On a page, any tap returns.
-    private func handleTap(_ tile: String, source: String) {
+    // On the strip: Claude's left half refreshes everything; its right half, Codex and Grok open their
+    // page. On a page, any tap returns.
+    private func handleTap(_ target: String, source: String) {
         guard let view = usageView else { return }
         if view.page != nil {
             view.closePage(reason: "tap")
             return
         }
         view.press()
-        if tile == "claude" {
+        if target == "claude-refresh" {
             tapRefresh(source: source)
         } else {
+            let tile = target == "claude-page" ? "claude" : target
             view.openPage(tile)
             event("page-open", provider: tile, detail: "tap")
             // A quiet one-provider manual refresh; its result rings on the page.
