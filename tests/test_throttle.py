@@ -72,6 +72,30 @@ def fast(root):
     assert [reader.recovery_spacing(n) for n in range(6)] == [60, 60, 120, 240, 480, 900]
     checks.append('retry_seconds: absent/0/past/invalid -> 0, real seconds/HTTP-date -> positive; spacing table 60/60/120/240/480/900')
 
+    # A fresh Desktop sample only ever delays the poll; it never beats server or recovery spacing or an error.
+    account = 'a' * 64
+    end = reader.datetime.fromtimestamp(now + 3600, reader.timezone.utc).isoformat()
+
+    def desktop(age, owner=account, reset=end):
+        return {'active_account': account, 'five_hour_percent': 10, 'five_hour_end': reset,
+                'five_hour_fetched_at': now - age, 'five_hour_freshness_basis': 'desktop_acquisition',
+                'five_hour_account': owner}
+
+    due = {'next_attempt_at': now - 1}
+    assert near(reader.provider_deadline(desktop(1), due, 60), now + 59, .5)
+    for snap in (desktop(61), desktop(1, owner='b' * 64), desktop(1, reset=None), {**desktop(1), 'active_account': None}):
+        assert reader.provider_deadline(snap, due, 60) == now - 1, snap
+    assert reader.provider_deadline(desktop(1), {'next_attempt_at': now + 500}, 60) == now + 500
+    assert reader.provider_deadline(desktop(1), {**due, 'server_retry_at': now + 300}, 60) == now + 300
+    assert reader.provider_deadline(desktop(1), {**due, 'recovery_next_at': now + 400}, 60) == now + 400
+    assert reader.provider_deadline(desktop(1), {**due, 'current_failure': 'rate_limited'}, 60) == now - 1
+    assert reader.provider_deadline({**desktop(1), 'error': 'rate_limited', 'retry_at': now + 90}, due, 60) == now + 90
+    mixed = {**desktop(15), 'seven_day_fetched_at': now - 5, 'seven_day_freshness_basis': 'api_acquisition'}
+    assert near(reader.provider_deadline(mixed, due, 60), now + 55, .5)
+    checks.append('Desktop deferral: only a <60 s, account-matched sample with a known reset delays the poll; never earlier '
+                  '(an older Desktop sample beside a newer API reading keeps the API deadline), '
+                  'never past server Retry-After or recovery spacing, and not while an error stands')
+
     f = Fixture(SCRIPT, root, 'fast-fixture'); out = {}
     try:
         # Real Retry-After 120 blocks every caller, including manual, and says why.
