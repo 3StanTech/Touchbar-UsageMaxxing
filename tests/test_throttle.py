@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Claude throttle contract through the real reader CLI and its own functions: 429 spacing
-60/120/240/480/900 s, one level down per complete success, exit at level 0 after three
-successes, manual taps (60 s floor, a refused tap never escalates), real Retry-After as the
-only server backoff, the bounded episode tally, and legacy metadata repair.
+"""Claude throttle contract through the real reader CLI and its own functions: the learned pace
+(429 spacing 120/240/480/900 s above the 60/30 s target; a level holds for `hold` complete
+successes before the reader tries one level faster; a refused try doubles `hold` up to 120, a
+try that holds halves it down to 10, and `hold` is kept across episodes), manual taps (a floor
+at the current pace; a refused tap never escalates or changes `hold`), real Retry-After as the
+only server backoff, the bounded episode tally, legacy metadata repair, and S5: the error rate
+of the learned pace against a server that accepts one request per 100 s, then one per 60 s.
 
 Some boundaries age isolated metadata instead of waiting real minutes.
 Run: USAGE_TEST_ROOT=<dir> python3 test_throttle.py --script <reader under root> --out <new dir under root>
@@ -69,8 +72,10 @@ def fast(root):
     for raw, want in cases.items():
         assert reader.retry_seconds(raw) == want, (raw, reader.retry_seconds(raw), want)
     future = reader.retry_seconds(formatdate(now + 300, usegmt=True)); assert 295 <= future <= 301, future
-    assert [reader.recovery_spacing(n) for n in range(6)] == [60, 60, 120, 240, 480, 900]
-    checks.append('retry_seconds: absent/0/past/invalid -> 0, real seconds/HTTP-date -> positive; spacing table 60/60/120/240/480/900')
+    assert [reader.recovery_spacing(n) for n in range(6)] == [60, 120, 240, 480, 900, 900]
+    assert [reader.recovery_spacing(n, 30) for n in range(6)] == [30, 120, 240, 480, 900, 900]
+    checks.append('retry_seconds: absent/0/past/invalid -> 0, real seconds/HTTP-date -> positive; '
+                  'spacing table 60/120/240/480/900/900 (target 30: 30/120/...)')
 
     # A fresh Desktop sample only ever delays the poll; it never beats server or recovery spacing or an error.
     account = 'a' * 64
@@ -98,41 +103,42 @@ def fast(root):
 
     f = Fixture(SCRIPT, root, 'fast-fixture'); out = {}
     try:
-        # Real Retry-After 120 blocks every caller, including manual, and says why.
-        f.reset(); f.sequence['claude'] = [{'status': 429, 'retry': 120}]
+        # A real Retry-After longer than the pace (300 s here) blocks every caller, including manual, and says why.
+        f.reset(); f.sequence['claude'] = [{'status': 429, 'retry': 300}]
         first = f.command('claude')['week']; m = meta(f)
         assert first['request']['attempted'] and first['fetch_error'] == 'rate_limited'
-        assert near(m['server_retry_at'] - time.time(), 120), m
+        assert near(m['server_retry_at'] - time.time(), 300), m
         rows = {r: f.command('claude', r)['week'] for r in ('manual', 'automatic', 'wake', 'provider-start')}
-        age_attempt(f); rows['manual-after-floor'] = f.command('claude', 'manual')['week']
+        age_attempt(f, by=121); rows['manual-after-floor'] = f.command('claude', 'manual')['week']
         assert len(reqs(f)) == 1, f.requests
         for name in ('manual', 'manual-after-floor'):
             q = rows[name]['request']; assert q['reason'] == 'manual' and not q['attempted'] and q['deferred_by'] == 'server_retry', q
             assert near(q['deferred_until'], m['server_retry_at'], .01), q
         assert rows['automatic']['request']['deferred_by'] == 'server_retry'
-        out['retry_after_120'] = {'first': first['request'], 'deferred': {k: v['request'] for k, v in rows.items()}}
-        checks.append('real Retry-After 120: manual/automatic/wake/provider-start make no request; manual reports deferred_by=server_retry until the server deadline (also after the 60 s floor)')
+        out['retry_after_300'] = {'first': first['request'], 'deferred': {k: v['request'] for k, v in rows.items()}}
+        checks.append('real Retry-After 300: manual/automatic/wake/provider-start make no request; manual reports deferred_by=server_retry until the server deadline (also after the 120 s floor)')
 
-        # Retry-After 0 and absent are local spacing only: manual bypasses it after the 60 s floor.
+        # Retry-After 0 and absent are local spacing only: manual bypasses it after the 120 s floor.
         for label, retry in (('retry_after_0', 0), ('retry_after_absent', None)):
             f.reset(); f.sequence['claude'] = [{'status': 429, 'retry': retry}, {}]
             first = f.command('claude')['week']; m = meta(f)
             assert 'server_retry_at' not in m and m['rate_limit_failures'] == 1 and m['recovery_state'] == 'recovering', m
-            assert near(first['retry_at'] - time.time(), 60), first
+            assert near(first['retry_at'] - time.time(), 120), first
             early = f.command('claude', 'manual')['week']['request']
             auto = f.command('claude')['week']['request']
-            assert early['deferred_by'] == 'manual_floor' and near(early['deferred_until'], m['attempts'][-1]['completed_at'] + 60, .05), early
+            assert early['deferred_by'] == 'manual_floor' and near(early['deferred_until'], m['attempts'][-1]['completed_at'] + 120, .05), early
             assert not auto['attempted'] and auto['deferred_by'] is None, auto
             assert len(reqs(f)) == 1
-            age_attempt(f)
+            age_attempt(f, by=121)
             manual = f.command('claude', 'manual')['week']
             assert manual['request']['attempted'] and len(reqs(f)) == 2, (manual['request'], f.requests)
             taps = [f.command('claude', 'manual')['week']['request'] for _ in range(5)]
             assert len(reqs(f)) == 2 and all(t['deferred_by'] == 'manual_floor' for t in taps), taps
             m = meta(f)
-            assert m['rate_limit_failures'] == 0 and m['recovery_successes'] == 1 and manual['request_interval_seconds'] == 60, m
+            assert m['rate_limit_failures'] == 1 and m['recovery_successes'] == 1 and manual['request_interval_seconds'] == 120, m
             out[label] = {'first_retry_in': first['retry_at'] - time.time(), 'early_manual': early, 'manual': manual['request'], 'taps': taps}
-        checks.append('Retry-After 0 / absent: no server_retry_at; automatic waits; manual inside the 60 s floor deferred (manual_floor); after the floor exactly one manual request; five rapid taps add none')
+        checks.append('Retry-After 0 / absent: no server_retry_at; level 1 waits 120 s; manual inside the 120 s floor deferred (manual_floor); '
+                      'after the floor exactly one manual request, which holds level 1; five rapid taps add none')
 
         # Escalation L1..L5 with cap, each step a real automatic 429 (spacing aged = metadata boundary).
         f.reset(); f.sequence['claude'] = [{'status': 429, 'retry': 0}] * 6
@@ -142,30 +148,35 @@ def fast(root):
             m = meta(f); levels.append({'level': m['rate_limit_failures'], 'interval': slot['request_interval_seconds'], 'retry_in': slot['retry_at'] - time.time()})
             if i < 5: expire_gates(f); slot = f.command('claude')['week']
         assert [l['level'] for l in levels] == [1, 2, 3, 4, 5, 5], levels
-        assert [l['interval'] for l in levels] == [60, 120, 240, 480, 900, 900], levels
+        assert [l['interval'] for l in levels] == [120, 240, 480, 900, 900, 900], levels
         assert all(near(l['retry_in'], l['interval']) for l in levels), levels
         assert len(reqs(f)) == 6 and 'server_retry_at' not in meta(f)
         out['escalation'] = levels
         assert meta(f)['throttle_episodes'][-1]['refused'] == 6
-        checks.append('automatic 429 escalation L1->L5 (60/120/240/480/900) with cap at 5; no server_retry_at; one episode tallies all 6 refusals')
+        checks.append('automatic 429 escalation L1->L5 (120/240/480/900/900) with cap at 5; no server_retry_at; one episode tallies all 6 refusals')
 
         # A refused tap inside an episode neither escalates nor restarts the long spacing.
         f.reset(); f.sequence['claude'] = [{'status': 429, 'retry': 0}] * 3
         f.command('claude'); expire_gates(f); f.command('claude')
-        due = meta(f)['recovery_next_at']; assert meta(f)['rate_limit_failures'] == 2 and near(due - time.time(), 120)
-        age_attempt(f); slot = f.command('claude', 'manual')['week']; m = meta(f); now = time.time()
+        due = meta(f)['recovery_next_at']; assert meta(f)['rate_limit_failures'] == 2 and near(due - time.time(), 240)
+        seed(f, recovery_hold=40)
+        age_attempt(f, by=200); early = f.command('claude', 'manual')['week']['request']
+        assert early['deferred_by'] == 'manual_floor' and near(early['deferred_until'] - time.time(), 40), early
+        age_attempt(f, by=41); slot = f.command('claude', 'manual')['week']; m = meta(f); now = time.time()
         assert slot['request']['attempted'] and m['rate_limit_failures'] == 2 and m['recovery_successes'] == 0, m
-        assert near(slot['next_refresh_at'], max(due, now + 60), 2), (slot['next_refresh_at'] - now, due - now)
+        assert m['recovery_hold'] == 40 and m['recovery_probe'] is False, m
+        assert near(slot['next_refresh_at'], max(due, now + 240), 2), (slot['next_refresh_at'] - now, due - now)
         ep = m['throttle_episodes'][-1]; assert (ep['refused'], ep['manual_refused'], ep.get('ended_at')) == (3, 1, None), ep
         expire_gates(f); f.sequence['claude'] = [{'status': 429, 'retry': 0}]; f.command('claude'); m = meta(f)
         assert m['rate_limit_failures'] == 3 and m['throttle_episodes'][-1]['refused'] == 4, m
-        checks.append('refused tap inside an episode keeps level 2, resets successes, keeps the next request >=60 s away without restarting 120 s spacing; a later automatic 429 still escalates')
+        checks.append('a tap inside an episode waits for the current pace (240 s at level 2); a refused tap keeps level 2 and hold, resets successes, '
+                      'keeps the next request the pace away; a later automatic 429 still escalates')
         f.reset(); f.command('claude'); seed(f, next_manual_at=time.time() - 1); f.sequence['claude'] = [{'status': 429, 'retry': 0}]
         f.command('claude', 'manual'); m = meta(f)
         assert m['rate_limit_failures'] == 1 and m['throttle_episodes'][-1]['manual_refused'] == 1, m
         checks.append('a 429 from a tap while healthy opens the episode at level 1')
         f.reset(); f.command('claude'); f.advance(age=1000)
-        seed(f, recovery_state='recovering', rate_limit_failures=0, recovery_successes=2, recovery_next_at=time.time() - 1, next_attempt_at=time.time() - 1,
+        seed(f, recovery_state='recovering', rate_limit_failures=0, recovery_successes=9, recovery_next_at=time.time() - 1, next_attempt_at=time.time() - 1,
              throttle_episodes=[{'started_at': time.time() - 600, 'refused': 2, 'manual_refused': 0}])
         f.command('claude'); m = meta(f); ep = m['throttle_episodes'][-1]
         assert 'recovery_state' not in m and near(ep['duration_seconds'], 600) and ep['ended_at'] > 0, m
@@ -180,15 +191,15 @@ def fast(root):
         # Start well past the floor, completion well inside it: the floor must count from completion.
         a['started_at'] -= 70; a['completed_at'] -= 50
         d['last_attempt_started_at'] -= 70; meta_path(f).write_text(json.dumps(d))
-        q = f.command('claude', 'manual')['week']['request']; assert q['deferred_by'] == 'manual_floor' and near(q['deferred_until'], a['completed_at'] + 60, .05), q
-        checks.append('the tap floor counts from the end of a slow refused request, never <60 s after a refusal')
+        q = f.command('claude', 'manual')['week']['request']; assert q['deferred_by'] == 'manual_floor' and near(q['deferred_until'], a['completed_at'] + 120, .05), q
+        checks.append('the tap floor counts from the end of a slow refused request, never less than the pace after a refusal')
         f.reset(); f.sequence['claude'] = []; f.command('claude'); f.advance(age=1000)
-        seed(f, recovery_state='recovering', rate_limit_failures=0, recovery_successes=2, recovery_next_at=time.time() - 1, next_attempt_at=time.time() - 1)
+        seed(f, recovery_state='recovering', rate_limit_failures=0, recovery_successes=9, recovery_next_at=time.time() - 1, next_attempt_at=time.time() - 1)
         f.command('claude'); m = meta(f); ep = m['throttle_episodes'][-1]
         assert 'recovery_state' not in m and ep.get('started_before_tally') is True and ep['ended_at'] > 0 and 'duration_seconds' not in ep, m
         checks.append('a pre-tally recovery that exits without another 429 is still recorded (start unknown)')
         f.advance(age=1000)
-        seed(f, recovery_state='recovering', rate_limit_failures=0, recovery_successes=2, recovery_next_at=time.time() - 1, next_attempt_at=time.time() - 1,
+        seed(f, recovery_state='recovering', rate_limit_failures=0, recovery_successes=9, recovery_next_at=time.time() - 1, next_attempt_at=time.time() - 1,
              throttle_episodes=[{}, 'x', {'started_at': -5, 'refused': 3}, {'started_at': time.time() + 500, 'ended_at': time.time(), 'refused': -4}]
                                + [{'started_at': 1, 'ended_at': 2, 'refused': 1}] * 120 + [{'started_at': time.time() - 300, 'refused': 2, 'manual_refused': -1}])
         f.command('claude'); rows = meta(f)['throttle_episodes']
@@ -196,7 +207,7 @@ def fast(root):
         assert rows[-1]['manual_refused'] == 0 and near(rows[-1]['duration_seconds'], 300) and all(r.get('started_at', 1) > 0 for r in rows)
         checks.append('malformed tally rows dropped or normalized (no negative counts or durations); bound 100 enforced on close')
         f.advance(age=1000)
-        seed(f, recovery_state='recovering', rate_limit_failures=0, recovery_successes=2, recovery_next_at=time.time() - 1, next_attempt_at=time.time() - 1,
+        seed(f, recovery_state='recovering', rate_limit_failures=0, recovery_successes=9, recovery_next_at=time.time() - 1, next_attempt_at=time.time() - 1,
              throttle_episodes=[{'started_at': time.time() + 1000, 'refused': 1}])
         f.command('claude'); ep = meta(f)['throttle_episodes'][-1]
         assert ep['ended_at'] > 0 and 'duration_seconds' not in ep, ep
@@ -208,18 +219,18 @@ def fast(root):
         before = f.command('claude', only=True)['week']
         assert before['recovery_state'] == 'recovering' and before['recovery_successes'] == 1 and before['request_interval_seconds'] == 900, before
         after = f.command('claude')['week']; m = meta(f)
-        assert after['request']['attempted'] and m['rate_limit_failures'] == 4 and m['recovery_successes'] == 2, m
-        assert after['request_interval_seconds'] == 480 and near(after['next_refresh_at'] - time.time(), 480), after
-        out['migration'] = {'before_interval': before['request_interval_seconds'], 'after_level': 4, 'after_interval': 480}
-        checks.append('live persisted shape {level 5, successes 1} loads and decays to level 4 (480 s) on one success')
+        assert after['request']['attempted'] and m['rate_limit_failures'] == 5 and m['recovery_successes'] == 2 and m['recovery_hold'] == 10, m
+        assert after['request_interval_seconds'] == 900 and near(after['next_refresh_at'] - time.time(), 900), after
+        out['migration'] = {'before_interval': before['request_interval_seconds'], 'after_level': 5, 'after_interval': 900}
+        checks.append('live persisted shape {level 5, successes 1} loads with hold 10 and holds level 5 (900 s) on one success')
 
         # A 429 mid-decay re-escalates from the current level.
         f.reset(); f.command('claude'); f.advance(age=1000)
         seed(f, recovery_state='recovering', rate_limit_failures=3, recovery_successes=2, recovery_next_at=time.time() - 1, next_attempt_at=time.time() - 1)
         f.sequence['claude'] = [{'status': 429, 'retry': 0}]
         slot = f.command('claude')['week']; m = meta(f)
-        assert m['rate_limit_failures'] == 4 and m['recovery_successes'] == 0 and slot['request_interval_seconds'] == 480, m
-        checks.append('429 at level 3 mid-decay re-escalates to level 4 (480 s) and resets successes')
+        assert m['rate_limit_failures'] == 4 and m['recovery_successes'] == 0 and slot['request_interval_seconds'] == 900, m
+        checks.append('429 at level 3 re-escalates to level 4 (900 s) and resets successes')
 
         # Partial success keeps the level and resets successes; malformed metadata loads conservatively.
         f.reset(); f.command('claude'); f.advance(age=1000)
@@ -239,11 +250,11 @@ def fast(root):
         d = meta(f); d.pop('last_attempt_started_at'); d['server_retry_at'] = time.time() + 830
         meta_path(f).write_text(json.dumps(d))
         q = f.command('claude', 'manual')['week']['request']
-        assert q['deferred_by'] == 'manual_floor' and near(q['deferred_until'], d['attempts'][-1]['completed_at'] + 60, .05), q
-        d = meta(f); d['attempts'][-1]['started_at'] -= 61; d['attempts'][-1]['completed_at'] -= 61; meta_path(f).write_text(json.dumps(d))
+        assert q['deferred_by'] == 'manual_floor' and near(q['deferred_until'], d['attempts'][-1]['completed_at'] + 120, .05), q
+        d = meta(f); d['attempts'][-1]['started_at'] -= 121; d['attempts'][-1]['completed_at'] -= 121; meta_path(f).write_text(json.dumps(d))
         q = f.command('claude', 'manual')['week']['request']
         assert q['attempted'] and 'server_retry_at' not in meta(f), (q, meta(f))
-        checks.append('legacy server_retry_at written from local spacing (latest 429 asked Retry-After 0) is dropped; missing last_attempt_started_at falls back to attempt history for the 60 s floor')
+        checks.append('legacy server_retry_at written from local spacing (latest 429 asked Retry-After 0) is dropped; missing last_attempt_started_at falls back to attempt history for the tap floor')
         # Deadlines this reader marked are kept; legacy ones are rebuilt from the recorded Retry-After.
         f.reset(); f.sequence['claude'] = [{'status': 429, 'retry': 0}]; f.command('claude')
         d = meta(f); d.update(server_retry_at=time.time() + 300, server_retry_basis='retry_after'); d['attempts'][-1]['started_at'] -= 61
@@ -259,13 +270,50 @@ def fast(root):
         checks.append('marked server deadlines are never rebuilt; a legacy deadline inflated to 900 s after Retry-After 120 is cut back to completion+120 (blocks at 10 s, allows at 130 s)')
         f.reset(); f.sequence['claude'] = [{'status': 429, 'retry': 10}]; f.command('claude')
         q = f.command('claude', 'manual')['week']['request']; m = meta(f)
-        assert q['deferred_by'] == 'manual_floor' and near(q['deferred_until'], m['attempts'][-1]['completed_at'] + 60, .05), q
-        checks.append('server Retry-After 10 inside the 60 s floor reports the later deadline (manual_floor) instead of premature eligibility')
+        assert q['deferred_by'] == 'manual_floor' and near(q['deferred_until'], m['attempts'][-1]['completed_at'] + 120, .05), q
+        checks.append('server Retry-After 10 inside the 120 s floor reports the later deadline (manual_floor) instead of premature eligibility')
         f.reset(); f.command('claude'); f.advance(age=1000)
-        seed(f, recovery_state='recovering', rate_limit_failures=1, recovery_successes=6, recovery_next_at=time.time() - 1, next_attempt_at=time.time() - 1)
-        assert f.command('claude', only=True)['week']['recovery_successes'] == 6
-        f.command('claude'); m = meta(f); assert 'recovery_state' not in m and 'rate_limit_failures' not in m, m
-        checks.append('migrated {level 5, successes 2} path: reachable count 6 at level 1 is kept and the next success exits recovery')
+        seed(f, recovery_state='recovering', rate_limit_failures=2, recovery_successes=8, recovery_next_at=time.time() - 1, next_attempt_at=time.time() - 1)
+        assert f.command('claude', only=True)['week']['recovery_successes'] == 8
+        f.command('claude'); m = meta(f)
+        assert (m['rate_limit_failures'], m['recovery_successes'], m['recovery_probe']) == (2, 9, False), m
+        f.advance(age=1000); expire_gates(f); f.command('claude'); m = meta(f)
+        assert (m['rate_limit_failures'], m['recovery_successes'], m['recovery_probe'], m['recovery_hold']) == (1, 0, True, 10), m
+        checks.append('a level holds through hold-1 successes and steps down exactly at the hold-th, as a probe with a fresh count')
+
+        # A refused probe doubles hold up to 120; a probe that holds halves it down to 10; hold outlives the episode.
+        for before, after in ((10, 20), (80, 120), (120, 120)):
+            f.reset(); f.command('claude'); f.advance(age=1000)
+            seed(f, recovery_state='recovering', rate_limit_failures=0, recovery_successes=3, recovery_probe=True, recovery_hold=before,
+                 recovery_next_at=time.time() - 1, next_attempt_at=time.time() - 1)
+            f.sequence['claude'] = [{'status': 429, 'retry': 0}]; slot = f.command('claude')['week']; m = meta(f)
+            assert (m['rate_limit_failures'], m['recovery_hold'], m['recovery_probe']) == (1, after, False), (before, m)
+            assert slot['request_interval_seconds'] == 120 and slot['poll_interval_seconds'] == 120, slot
+        f.reset(); f.command('claude'); f.advance(age=1000)
+        seed(f, recovery_state='recovering', rate_limit_failures=2, recovery_successes=3, recovery_probe=False, recovery_hold=40,
+             recovery_next_at=time.time() - 1, next_attempt_at=time.time() - 1)
+        f.sequence['claude'] = [{'status': 429, 'retry': 0}]; f.command('claude'); m = meta(f)
+        assert (m['rate_limit_failures'], m['recovery_hold']) == (3, 40), m
+        checks.append('a refused probe doubles hold (10->20, 80->120, capped at 120); a refusal that was not a probe keeps hold')
+        for before, after, level in ((40, 20, 1), (10, 10, 1), (30, 15, 0)):
+            f.reset(); f.command('claude'); f.advance(age=1000)
+            seed(f, recovery_state='recovering', rate_limit_failures=level, recovery_successes=before - 1, recovery_probe=True, recovery_hold=before,
+                 recovery_next_at=time.time() - 1, next_attempt_at=time.time() - 1)
+            f.command('claude'); m = meta(f)
+            if level:
+                assert (m['rate_limit_failures'], m['recovery_hold'], m['recovery_probe'], m['recovery_successes']) == (0, after, True, 0), (before, m)
+            else:
+                assert 'recovery_state' not in m and 'rate_limit_failures' not in m and 'recovery_probe' not in m and m['recovery_hold'] == after, m
+                assert m['throttle_episodes'][-1].get('ended_at'), m
+        f.sequence['claude'] = [{'status': 429, 'retry': 0}]; f.advance(age=1000); f.command('claude'); m = meta(f)
+        assert (m['rate_limit_failures'], m['recovery_hold']) == (1, 15), m
+        checks.append('a probe that holds halves hold (40->20, floor 10) and tries the next level; the target holding exits recovery '
+                      'and keeps hold (15), which the next episode starts from')
+        f.reset(); f.command('claude'); f.advance(age=1000)
+        seed(f, recovery_hold=500, recovery_state='recovering', rate_limit_failures=1, recovery_successes=0, recovery_probe='yes',
+             recovery_next_at=time.time() - 1, next_attempt_at=time.time() - 1)
+        f.command('claude'); m = meta(f); assert (m['recovery_hold'], m['recovery_probe'], m['recovery_successes']) == (10, False, 1), m
+        checks.append('malformed hold or probe loads as 10 / false')
 
         # Codex: independent, same server/local split, no Claude recovery state.
         f.reset(); f.sequence['codex'] = [{'status': 429, 'retry': 0}]
@@ -283,6 +331,59 @@ def fast(root):
     return {'checks': checks}
 
 
+def s5(root):
+    """S5: the real reader against a server model that refuses any request less than `gap` seconds
+    after its last accepted one. Virtual time advances by the wait the reader chose; metadata aging
+    makes each wait elapse at once, so no real minutes pass."""
+    f = Fixture(SCRIPT, root, 's5-fixture'); trace = []; clock = 0.0; accepted_at = 0.0
+    try:
+        f.command('claude')  # a healthy reading at virtual time 0
+
+        def attempt(gap, number):
+            nonlocal clock, accepted_at
+            card = f.command('claude', only=True)['week']
+            clock += max(0.0, card['next_refresh_at'] - time.time())  # the wait the reader chose
+            before = meta(f)
+            level, hold, probe = int(before.get('rate_limit_failures', 0)), before.get('recovery_hold', 10), before.get('recovery_probe') is True
+            refuse = clock - accepted_at < gap
+            f.sequence['claude'] = [{'status': 429, 'retry': 0} if refuse else {}]
+            f.advance(age=1000); expire_gates(f)
+            slot = f.command('claude')['week']
+            assert slot['request']['attempted'], (number, slot['request'])
+            if not refuse: accepted_at = clock
+            after = meta(f)
+            row = {'attempt': number, 'clock': round(clock, 1), 'level': level, 'hold': hold, 'probe': probe,
+                   'outcome': 'refused' if refuse else 'accepted', 'level_after': int(after.get('rate_limit_failures', 0)),
+                   'hold_after': after.get('recovery_hold', 10), 'recovering_after': after.get('recovery_state') == 'recovering'}
+            trace.append(row)
+            return row
+
+        first = [attempt(100, n) for n in range(1, 301)]
+        refused = [r for r in first if r['outcome'] == 'refused']
+        assert len(refused) <= 6, [(r['attempt'], r['level'], r['hold']) for r in refused]
+        assert refused and refused[0]['attempt'] == 1 and all(r['probe'] for r in refused[1:]), refused
+        assert max(r['hold_after'] for r in first) == 120, first[-1]
+        gaps = [b['clock'] - a['clock'] for a, b in zip(first, first[1:]) if a['outcome'] == 'accepted' and b['outcome'] == 'accepted']
+        assert max(gaps) <= 300, max(gaps)
+        # The endpoint relaxes: within the next `hold` successes the reader is back at the target, then exits.
+        hold, second = first[-1]['hold_after'], []
+        while not second or second[-1]['recovering_after']:
+            second.append(attempt(50, 301 + len(second)))
+            assert len(second) <= 2 * hold + 2, second[-1]
+        assert all(r['outcome'] == 'accepted' for r in second), [r for r in second if r['outcome'] != 'accepted']
+        back = next(i for i, r in enumerate(second) if r['level_after'] == 0)
+        assert back < hold, (back, hold)
+        assert second[-1]['hold_after'] == hold // 2 and meta(f)['recovery_hold'] == hold // 2, second[-1]
+        summary = {'phase_1': {'attempts': len(first), 'refused': len(refused), 'refused_at': [r['attempt'] for r in refused],
+                               'max_gap_s': max(gaps), 'final_hold': first[-1]['hold_after']},
+                   'phase_2': {'attempts': len(second), 'refused': 0, 'level_0_after': back + 1, 'exit_hold': second[-1]['hold_after']}}
+        (root / 's5-trace.json').write_text(json.dumps({'summary': summary, 'trace': trace}, indent=1))
+        return [f'S5: 300 automatic attempts against one-per-100-s: {len(refused)} refusals (first from the normal pace, the rest at probes '
+                f'{[r["attempt"] for r in refused[1:]]}), hold reached 120, max gap between successes {max(gaps):.0f} s; '
+                f'one-per-60-s afterwards: back at the target after {back + 1} successes, exit after {len(second)} with hold {hold // 2}, no refusal']
+    finally:
+        f.close()
+
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(); p.add_argument('--script', required=True); p.add_argument('--out', required=True); a = p.parse_args()
@@ -291,7 +392,7 @@ if __name__ == '__main__':
     report = {'reader_sha256': sha(SCRIPT), 'limits': ['synthetic loopback fixtures; no live provider readiness claim']}
     code = 0
     try:
-        report['checks'] = fast(OUT / 'fast'); report['result'] = 'pass'; print('throttle: pass', flush=True)
+        report['checks'] = fast(OUT / 'fast')['checks'] + s5(OUT / 's5'); report['result'] = 'pass'; print('throttle: pass', flush=True)
     except Exception as exc:
         report.update(result='fail', error=str(exc), traceback=traceback.format_exc()); code = 1; print(clean(report['traceback']), flush=True)
     finally:

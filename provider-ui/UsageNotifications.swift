@@ -28,11 +28,11 @@ struct UsageWarningWindow: Codable {
         default: return nil
         }
         guard ["claude", "codex"].contains(provider), fresh, hasAcquisition, account?.isEmpty == false,
-              interval == 30 || interval == 60,
+              interval.isFinite, interval > 0,
               let percent, percent.isFinite, percent >= threshold, percent <= 100,
               let reset, reset.isFinite, reset > now, reset <= now + (kind == "five_hour" ? 18_001 : 604_801),
               let acquired, acquired.isFinite, acquired > 0, acquired <= now,
-              now - acquired <= interval + 5,
+              now - acquired <= min(interval + 5, 300),
               acquired >= reset - (kind == "five_hour" ? 18_001 : 604_801) else { return nil }
         return "usage-limit.\(provider).\(kind).\(Int(reset))"
     }
@@ -53,6 +53,12 @@ struct MonitoringReading: Codable {
     var acquired: Double
     var reset: Double
     var account: String? = nil
+    /// The reader's allowed pace when this reading was last seen; absent in older ledgers.
+    var interval: Double? = nil
+
+    /// "Monitoring delayed" waits two and a half paces: 180 s at 30 or 60 s, 300 s at 120 s or slower,
+    /// so one refused try at a slow pace is not a delay, and a real 5-minute gap always is.
+    var gap: Double { min(300, max(180, 2.5 * (interval ?? 60))) }
 }
 
 struct MonitoringEpisode: Codable {
@@ -87,7 +93,8 @@ struct UsageWarningLedger: Codable {
         warningAccounts = try c.decodeIfPresent([String: String].self, forKey: .warningAccounts) ?? [:]
         delivery = try c.decodeIfPresent([String: Double].self, forKey: .delivery) ?? [:]
         guard [scheduled, intents, nativeSeen, delivery].allSatisfy({ $0.values.allSatisfy { $0.isFinite && $0 > 0 } }),
-              readings.values.allSatisfy({ $0.percent.isFinite && (0...100).contains($0.percent) && $0.acquired.isFinite && $0.acquired > 0 && $0.reset.isFinite }),
+              readings.values.allSatisfy({ $0.percent.isFinite && (0...100).contains($0.percent) && $0.acquired.isFinite && $0.acquired > 0 && $0.reset.isFinite
+                  && ($0.interval.map { $0.isFinite && $0 > 0 } ?? true) }),
               episodes.allSatisfy({ ["claude", "codex"].contains($0.key) && $0.value.id.hasPrefix("usage-monitoring-gap/" + $0.key + "/") && !$0.value.affected.isEmpty && $0.value.affected.allSatisfy({ ["five_hour", "seven_day"].contains($0.key) && $0.value.isFinite && $0.value > 0 }) })
         else { throw CocoaError(.fileReadCorruptFile) }
     }
@@ -147,12 +154,17 @@ struct UsageWarningLedger: Codable {
             guard ["claude", "codex"].contains(w.provider), ["five_hour", "seven_day"].contains(w.kind) else { continue }
             let key = w.provider + "/" + w.kind
             if readings[key]?.account != w.account { readings.removeValue(forKey: key) }
+            // The same reading keeps its age, but its gap follows the pace the reader now has.
+            if let acquired = w.acquired, readings[key]?.acquired == acquired, w.interval.isFinite, w.interval > 0 {
+                readings[key]?.interval = w.interval
+            }
             guard let account = w.account, w.hasAcquisition,
                   let pct = w.percent, pct.isFinite, (0...100).contains(pct),
                   let acquired = w.acquired, acquired.isFinite, acquired > 0, acquired <= now,
                   acquired > (readings[key]?.acquired ?? 0) else { continue }
             if let reset = w.reset, reset.isFinite, reset > now {
-                readings[key] = MonitoringReading(percent: pct, acquired: acquired, reset: reset, account: account)
+                readings[key] = MonitoringReading(percent: pct, acquired: acquired, reset: reset, account: account,
+                                                  interval: w.interval.isFinite && w.interval > 0 ? w.interval : nil)
             } else {
                 readings.removeValue(forKey: key)
             }
@@ -175,7 +187,7 @@ struct UsageWarningLedger: Codable {
         guard let activeAge, activeAge >= 180 else { return [:] }
         var result: [String: MonitoringReading] = [:]
         for kind in ["five_hour", "seven_day"] {
-            if let r = readings[provider + "/" + kind], r.acquired <= now, now - r.acquired >= 180,
+            if let r = readings[provider + "/" + kind], r.acquired <= now, now - r.acquired >= r.gap,
                r.reset > now, r.percent >= (kind == "five_hour" ? 88 : 97) { result[kind] = r }
         }
         return result
@@ -351,7 +363,7 @@ final class UsageNotifications: NSObject, UNUserNotificationCenterDelegate {
                 guard let r = ledger.readings[provider + "/" + kind], r.reset > now,
                       r.percent >= (kind == "five_hour" ? 88 : 97) else { continue }
                 delays.append(r.reset - now)
-                let due = max(r.acquired + 180 - now, 180 - activeAge)
+                let due = max(r.acquired + r.gap - now, 180 - activeAge)
                 if due > 0 && (ledger.episodes[provider]?.sent != true || ledger.episodes[provider]?.affected[kind] == nil) { delays.append(due) }
             }
         }

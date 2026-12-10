@@ -65,6 +65,10 @@ for name, changes in [('stale', {'fresh': False}), ('age exceeds fast allowance'
                       ('window ended', {'reset': now}), ('unknown percentage', {'percent': None}), ('unknown source', {'basis': 'unknown'}), ('invalid provider', {'provider': 'other'})]:
     add(name, False, **changes)
 add('fast freshness boundary', acquired=now - 35); add('normal freshness boundary', interval=60, acquired=now - 65)
+# S4: warnings follow the reader's allowed pace, capped at the 5-minute freshness target.
+add('pace 120, 100 s old', interval=120, percent=91, acquired=now - 100); add('pace 120, 126 s old', False, interval=120, percent=91, acquired=now - 126)
+add('pace 480, 290 s old', interval=480, percent=91, acquired=now - 290); add('pace 480, 301 s old', False, interval=480, percent=91, acquired=now - 301)
+add('pace 0 rejected', False, interval=0, acquired=now - 1)
 r, actual = run('notification-rules', {'cases': cases}, 'notification-rules')
 ok = actual is not None and [row['case'] for row in actual] == [c['case'] for c in cases]
 for row, (schedule, eligible) in zip(actual or [], expected):
@@ -157,6 +161,25 @@ for provider in ['claude', 'codex']:
             count += 1
 
 
+# S4: the monitoring-gap banner waits two and a half paces, between 180 and 300 s. A reading taken at
+# 60 s keeps its age when the reader slows to 120 s, but its gap follows the new pace.
+near_claude = dict(base, percent=88, acquired=now - 100, interval=60)
+r, rows = run('monitoring-rules', {'seed': {'version': 2, 'scheduled': {}, 'readings': {}, 'episodes': {}}, 'cases': [
+    {'case': 'pace 60, 100 s', 'now': now, 'active_age': 400, 'authorized': True, 'windows': [near_claude]},
+    {'case': 'pace 120, 299 s', 'now': now + 199, 'active_age': 400, 'authorized': True, 'windows': [dict(near_claude, interval=120)]},
+    {'case': 'pace 120, 300 s', 'now': now + 200, 'active_age': 400, 'authorized': True, 'windows': [dict(near_claude, interval=120)]},
+]}, 'monitoring-pace-claude')
+check('gap banner at pace 120: none at 299 s, one at 300 s (pace taken from the latest card)',
+      rows is not None and [len(row['scheduled']) for row in rows] == [0, 0, 1]
+      and rows[-1]['ledger']['readings']['claude/five_hour'].get('interval') == 120, r.stderr or rows)
+near_codex = dict(base, provider='codex', percent=88, acquired=now - 179.9, interval=60)
+r, rows = run('monitoring-rules', {'seed': {'version': 2, 'scheduled': {}, 'readings': {}, 'episodes': {}}, 'cases': [
+    {'case': 'codex pace 60, 179.9 s', 'now': now, 'active_age': 400, 'authorized': True, 'windows': [near_codex]},
+    {'case': 'codex pace 60, 180 s', 'now': now + .1, 'active_age': 400, 'authorized': True, 'windows': [near_codex]},
+]}, 'monitoring-pace-codex')
+check('gap banner for Codex at pace 60 keeps 180 s', rows is not None and [len(row['scheduled']) for row in rows] == [0, 1], r.stderr or rows)
+
+
 # Health labels: what the strip and menu say for each reader state.
 def meter(pct, age, fresh=True):
     return {'pct': pct, 'end': '', 'color': '48,209,88', 'fetched_at': now - age, 'observed_at': now - age, 'freshness_basis': 'api_acquisition', 'is_fresh': fresh}
@@ -183,6 +206,11 @@ labels = [
      ['↻\u202f<1m', None], 'Desktop reset unknown'),
     ('access denied', card('access_denied', 700, False), ['↻\u202f11m', '↻\u202f11m'], 'usage access denied'),
     ('stale without failure', card(None, 720, False), ['↻\u202f12m', '↻\u202f12m'], 'waiting for fresh usage'),
+    # Fresh against the allowed pace, never past the 5-minute target, whatever the card says.
+    ('pace 240, 200 s old', card(None, 200, True, poll_interval_seconds=240), [None, None], 'up to date'),
+    ('pace 480, 290 s old', card(None, 290, True, poll_interval_seconds=480), [None, None], 'up to date'),
+    ('pace 480, 310 s old', card(None, 310, True, poll_interval_seconds=480), ['↻\u202f5m', '↻\u202f5m'], 'waiting for fresh usage'),
+    ('pace 120, 126 s old', card(None, 126, True, poll_interval_seconds=120), ['↻\u202f2m', '↻\u202f2m'], 'waiting for fresh usage'),
 ] + [(f'{failure}, cached reading kept', card(failure, 700, False), ['↻\u202f11m', '↻\u202f11m'], text) for failure, text in [
     ('transport_timeout', 'usage request timed out'), ('renewal_transport_timeout', 'usage request timed out'),
     ('malformed_response', 'usage response incomplete or invalid'), ('renewal_malformed_response', 'usage response incomplete or invalid'),
@@ -738,8 +766,93 @@ def drive_log(rows, fixture):
 _, state, events = launch("app-log", [{"after": 0.01, "providers": []}], drive_log, timeout=30, prepare=change_only)
 observed = [r["detail"] for r in events if r["event"] == "cache-observed"]
 check("cache re-reads are logged only when the strip changed, with the quiet ones counted",
-      steps == [1, 1, 2] and len(observed) == 2 and all(re.fullmatch(r"skipped=\d+", d) for d in observed)
-      and int(observed[1].split("=")[1]) >= 1, {"steps": steps, "observed": observed})
+      steps == [1, 1, 2] and len(observed) == 2 and all(re.fullmatch(r"skipped=\d+ gated=\d+", d) for d in observed)
+      and int(observed[1].split()[0].split("=")[1]) >= 1, {"steps": steps, "observed": observed})
+
+
+# S3: the app skips re-reading what its own refreshes wrote, and still applies another reader's write.
+def external_codex(fixture, rows):
+    """Another reader (a terminal status line) writes a new Codex card; returns when it landed on disk."""
+    fixture.rows["codex"] = rows
+    fixture.advance("codex", age=0)
+    left = fixture.deadline - time.monotonic()
+    r = subprocess.run(fixture.args("codex", "manual"), input="{}", capture_output=True, text=True, timeout=max(1, left))
+    assert r.returncode == 0, r.stderr
+    return max(f.stat().st_mtime for f in fixture.cache.iterdir() if f.is_file())
+
+
+gate = {}
+
+
+def drive_gate(rows, fixture):
+    done = {r["provider"] for r in rows if r["event"] == "refresh-complete"}
+    if "written" not in gate:
+        if done != {"claude", "codex", "grok"}:
+            return False
+        gate.setdefault("settled_from", time.monotonic())
+        if time.monotonic() - gate["settled_from"] < 1.5:
+            return False  # let the folder events of the last refresh reach the gate
+        gate["quiet_rows"] = len(rows)
+        gate["written"] = external_codex(fixture, (33, 44))
+        gate["written_at"] = time.monotonic()
+        return False
+    return any(r["event"] == "cache-observed" and r["time"] >= gate["written"] for r in rows) or time.monotonic() - gate["written_at"] > 3
+
+
+def started_fixture(fixture):
+    """Readings already on disk and due, so the app's first refreshes each make a request and write."""
+    fixture.command("all")
+    for provider in ("claude", "codex", "grok"):
+        fixture.advance(provider, age=1000)
+
+
+_, _, events = launch("cache-gate", [{"after": 0.01, "providers": ["claude", "codex", "grok"]}], drive_gate, timeout=30, prepare=started_fixture)
+quiet = events[:gate.get("quiet_rows", 0)]
+check("S3a: after the app's own refreshes no cache re-read begins and the gate skips at least once",
+      "quiet_rows" in gate and not any(r["event"] == "cache-read" for r in quiet) and any(r["event"] == "cache-skip" for r in quiet),
+      [(r["event"], r["provider"], r["detail"]) for r in quiet])
+reads = [r for r in events if r["event"] == "cache-read" and float(r["detail"].split("=")[1]) >= gate.get("written", 1e18)]
+landed = [r for r in events if r["event"] == "cache-observed" and r["time"] >= gate.get("written", 1e18)]
+check("S3b: another reader's Codex card, written while nothing is in flight, is re-read within 1 s and shown",
+      len(reads) == 1 and reads[0]["time"] - gate["written"] <= 1 and landed != [],
+      {"reads": reads, "observed": landed, "written": gate.get("written")})
+
+held = {}
+
+
+def drive_held(rows, fixture):
+    started = any(r["event"] == "refresh-start" and r["provider"] == "claude" for r in rows)
+    done = {r["provider"] for r in rows if r["event"] == "refresh-complete"}
+    if "written" not in held:
+        if not started or not {"codex", "grok"} <= done or "claude" in done:
+            return False
+        held["written"] = external_codex(fixture, (34, 45))
+        held["at"] = time.monotonic()
+        return False
+    if "released" not in held:
+        if time.monotonic() - held["at"] < 0.8:
+            return False
+        held["before_release"] = len(rows)
+        held["released"] = time.monotonic()
+        fixture.hold["claude"].set()
+        return False
+    return any(r["event"] == "cache-observed" and r["time"] >= held["written"] for r in rows) or time.monotonic() - held["released"] > 4
+
+
+def hold_claude(fixture):
+    import threading
+    started_fixture(fixture)
+    fixture.hold["claude"] = threading.Event()
+
+
+_, _, events = launch("cache-gate-inflight", [{"after": 0.01, "providers": ["claude", "codex", "grok"]}], drive_held, timeout=30, prepare=hold_claude)
+before = events[:held.get("before_release", 0)]
+claude_done = index(events, "refresh-complete", "claude")
+after_reads = [r for r in events[claude_done or len(events):] if r["event"] == "cache-read" and float(r["detail"].split("=")[1]) >= held.get("written", 1e18)]
+check("S3c: a card written during an in-flight Claude refresh waits for it, then is applied",
+      "released" in held and not any(r["event"] == "cache-read" for r in before) and claude_done is not None and after_reads != []
+      and any(r["event"] == "cache-observed" and r["time"] >= held["written"] for r in events[claude_done:]),
+      [(r["event"], r["provider"], r["detail"]) for r in events])
 
 
 _, state, _ = launch("app-log-rotation", [{"after": 0.01, "providers": []}] + [{"after": 0.5 + i / 10, "health": True} for i in range(6)],

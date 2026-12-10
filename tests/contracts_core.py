@@ -53,8 +53,8 @@ with tempfile.TemporaryDirectory(dir=ROOT/'fixtures') as tmp:
    assert time.time()<end,provider+' request never arrived'
    time.sleep(.02)
  def passed(name):results.append({'scenario':name,'result':'pass'})
- reset();before=len(requests);x=cmd(only=True);assert set(x)=={'week','codex','grok'} and len(requests)==before;passed('cache-only without credentials or HTTP')
- x=cmd('claude','automatic');assert set(x)=={'week'} and x['week']['five_hour']['pct']==27;passed('selected provider retains top-level key and usage schema')
+ reset();before=len(requests);x=cmd(only=True);assert set(x)=={'week','codex','grok','cache_stamp'} and len(requests)==before;passed('cache-only without credentials or HTTP')
+ x=cmd('claude','automatic');assert set(x)=={'week','cache_stamp'} and x['week']['five_hour']['pct']==27;passed('selected provider retains top-level key and usage schema')
  cmd('claude','manual');assert len(requests)==2
  cmd('claude','manual');assert len(requests)==2;passed('manual bypasses ordinary TTL once, repeated clicks stay bounded')
  reset();mode['claude']=302;x=cmd('claude');assert x['week']['error']=='usage_unavailable' and len(requests)==1;passed('test mode rejects redirects without forwarding synthetic credentials')
@@ -106,7 +106,7 @@ with tempfile.TemporaryDirectory(dir=ROOT/'fixtures') as tmp:
  # Advance only fixture deadlines, never the live cache or wall clock.
  reset();mode.update(claude=429,retry='0');meta=cache/'statusline-claude-weekly.json.refresh.json'
  # Refused taps inside an episode do not escalate, so escalation is driven by automatic calls.
- for expected in [60,120,240,480,900,900]:
+ for expected in [120,240,480,900,900,900]:
   started=time.time();x=cmd('claude','automatic');wait=x['week']['retry_at']-started
   assert expected<=wait<expected+3,(expected,wait)
   assert x['week']['error']=='usage_unavailable' and x['week']['fetch_error']=='rate_limited'
@@ -114,10 +114,10 @@ with tempfile.TemporaryDirectory(dir=ROOT/'fixtures') as tmp:
   for reason in ['manual','wake','provider-start','automatic']:cmd('claude',reason)
   assert len(requests)==n
   d=json.loads(cp.read_text());d['retry_at']=time.time()-1;cp.write_text(json.dumps(d))
-  # Manual calls also honour the 60 s attempt floor while failing.
+  # Manual calls also honour the attempt floor (the current pace) while recovering.
   m=json.loads(meta.read_text());m['server_retry_at']=time.time()-1;m['next_attempt_at']=time.time()-1;m['recovery_next_at']=time.time()-1;m['last_attempt_started_at']=time.time()-61;[a.update(started_at=a['started_at']-61,completed_at=a.get('completed_at',a['started_at'])-61) for a in m.get('attempts',[])];meta.write_text(json.dumps(m))
- # One success after level 5 steps down to level 4 (480 s) and keeps recovery.
- mode['claude']=200;x=cmd('claude');assert x['week']['error'] is None and json.loads(meta.read_text())['rate_limit_failures']==4 and x['week']['recovery_successes']==1 and x['week']['request_interval_seconds']==480;passed('zero Retry-After backs off 60/120/240/480/900 and one success decays to 480 s while retaining recovery')
+ # One success at level 5 holds the level: a level is left only after `hold` (10) successes.
+ mode['claude']=200;x=cmd('claude','automatic');assert x['week']['error'] is None and json.loads(meta.read_text())['rate_limit_failures']==5 and x['week']['recovery_successes']==1 and x['week']['request_interval_seconds']==900,(x['week']['error'],json.loads(meta.read_text()).get('rate_limit_failures'),x['week']['recovery_successes'],x['week']['request_interval_seconds'],x['week']['request']);passed('zero Retry-After backs off 120/240/480/900/900 and one success keeps level 5 (900 s) until the learned hold')
  reset();mode.update(claude=429,retry='1800');started=time.time();x=cmd('claude');assert x['week']['retry_at']-started>=1800;passed('long server retry deadline is never shortened')
  reset();cfg['claude_credentials']=[];config.write_text(json.dumps(cfg));x=cmd('claude');assert x['week']['error']=='usage_unavailable' and x['week']['fetch_error']=='sign_in_required' and not requests;passed('missing reader credential does not assert app logout')
 server.shutdown()

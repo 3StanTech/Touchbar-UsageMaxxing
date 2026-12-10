@@ -446,6 +446,26 @@ def write_cache(path: Path, data: dict) -> None:
             tmp.unlink(missing_ok=True)
 
 
+def cache_stamp() -> str:
+    """Metadata of the cache files a card can come from (cards and their refresh meta, never
+    locks, request logs or write_cache temp files): one `name inode size mtime_ns` line per file,
+    sorted. The app compares it with its own lstat of the folder to skip re-reads after writes
+    it has already applied; it never opens a file. Any mismatch only costs one extra re-read."""
+    rows = []
+    try:
+        with os.scandir(cache_file("statusline-weekly.json").parent) as entries:
+            for entry in entries:
+                if not (entry.name.startswith("statusline-") and entry.name.endswith(".json")): continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                rows.append(f"{entry.name} {st.st_ino} {st.st_size} {st.st_mtime_ns}")
+    except FileNotFoundError:
+        return ""
+    return "\n".join(sorted(rows))
+
+
 @contextmanager
 def cache_lock(path: Path, *, blocking: bool = True):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -624,14 +644,20 @@ def record_fetch_error(path: Path, error: str, wait: int, started_at: float, ser
         manual = REFRESH_REASON == "manual"
         tally_throttle(meta, manual)
         if manual and recovering(meta):
-            # D22: a refused tap inside an episode does not raise the level or
-            # restart the long spacing; it breaks the success run and keeps the
-            # next request at least 60 s away, like the normal cadence.
+            # D22: a refused tap inside an episode does not raise the level, change the
+            # learned hold or restart the long spacing; it breaks the success run and
+            # keeps the next request at least the current pace away.
             meta["recovery_successes"] = 0
-            wait = max(wait, 60)
+            level = max(0, min(5, int(number(meta.get("rate_limit_failures"), 1))))
+            wait = max(wait, recovery_spacing(level, pace_target(meta)))
         else:
             failures = min(5, max(0, int(number(meta.get("rate_limit_failures")))) + 1)
-            meta.update(recovery_state="recovering", recovery_successes=0, rate_limit_failures=failures)
+            if meta.get("recovery_probe") is True:
+                # The faster pace was refused before it proved itself: wait twice as many
+                # successes before the next try (the learned limit, kept across episodes).
+                meta["recovery_hold"] = min(120, 2 * recovery_hold(meta))
+            meta.update(recovery_state="recovering", recovery_successes=0, rate_limit_failures=failures,
+                        recovery_probe=False)
             wait = max(wait, recovery_spacing(failures))
     grok = path.name == "statusline-weekly.json"
     previous_retry = meta.get("retry_at") if grok else current.get("retry_at")
@@ -1031,14 +1057,15 @@ def number(raw, default=0.0):
     except (ValueError, TypeError, OverflowError): return default
 
 
-def window_fresh(snap, window, interval, now=None):
+def window_fresh(snap, window, limit, now=None):
+    """A measured, unexpired window at most `limit` seconds old."""
     now = time.time() if now is None else now
     _, pct_key, end_key = next(row for row in WINDOW_FIELDS if row[0] == window)
     stamp = number(snap.get(window + "_fetched_at"))
     end = parse_expiry(snap.get(end_key))
     pct = number(snap.get(pct_key), None)
     return (pct is not None and not isinstance(snap.get(pct_key), bool) and 0 <= pct <= 100 and snap.get(window + "_freshness_basis") in ACQUISITION_BASES
-            and stamp > 0 and 0 <= now - stamp <= interval + 5
+            and stamp > 0 and 0 <= now - stamp <= limit
             and (end.timestamp() > now if end is not None else snap.get(window + "_freshness_basis") == "desktop_acquisition"))
 
 
@@ -1049,12 +1076,22 @@ def poll_interval(snap, meta=None, *, provider=None):
     high = False
     windows = WINDOW_FIELDS[:1] if provider == "grok" else WINDOW_FIELDS
     for window, pct_key, _ in windows:
-        fresh = window_fresh(snap, window, 30 if meta.get("poll_interval_seconds") == 30 else 60, now)
+        fresh = window_fresh(snap, window, pace_target(meta) + 5, now)
         known.append(fresh)
         if fresh and number(snap.get(pct_key)) >= (88 if window == "five_hour" else 97): high = True
     if high: return 30
     if all(known): return 60
+    return pace_target(meta)
+
+
+def pace_target(meta):
+    """The last chosen target (30 s near limits, else 60 s); the throttle spaces from it."""
     return 30 if meta.get("poll_interval_seconds") == 30 else 60
+
+
+def fresh_limit(pace):
+    """Fresh means as new as the allowed pace, never older than the 5-minute target."""
+    return min(pace + 5, 300)
 
 
 def desktop_sample_defers(snap, window, end_key, now):
@@ -1128,6 +1165,7 @@ def recovering(meta):
 
 def normalize_recovery(meta, cached):
     meta = dict(meta)
+    if "recovery_hold" in meta: meta["recovery_hold"] = recovery_hold(meta)
     active = (cached.get("error") == "rate_limited" or recovering(meta)
               or meta.get("recovery_state") not in (None, "normal")
               or ("rate_limit_failures" in meta and meta["rate_limit_failures"] != 0))
@@ -1135,24 +1173,32 @@ def normalize_recovery(meta, cached):
     level = meta.get("rate_limit_failures", 1)
     if type(level) is not int or not 0 <= level <= 5: level = 5
     successes = meta.get("recovery_successes", 0)
-    # Reachable counts stay below 7 (5 decay steps plus 2 carried from the
-    # pre-decay rule); anything larger is malformed.
-    if type(successes) is not int or not 0 <= successes <= 6: successes = 0
-    meta.update(recovery_state="recovering", rate_limit_failures=level, recovery_successes=successes)
+    # A level is left after `hold` (at most 120) successes; anything larger is malformed.
+    if type(successes) is not int or not 0 <= successes <= 120: successes = 0
+    meta.update(recovery_state="recovering", rate_limit_failures=level, recovery_successes=successes,
+                recovery_hold=recovery_hold(meta), recovery_probe=meta.get("recovery_probe") is True)
     # Reconstruct from real persisted evidence, never from each cache read's time.
     evidence = max(number(cached.get("error_at")), number(cached.get("fetched_at")))
     if cached.get("error") != "rate_limited":
-        meta["recovery_next_at"] = max(number(meta.get("recovery_next_at")), evidence + recovery_spacing(level))
+        meta["recovery_next_at"] = max(number(meta.get("recovery_next_at")), evidence + recovery_spacing(level, pace_target(meta)))
     return meta
 
 
-def recovery_spacing(level):
-    # Level 0 is still proving sustained success at the normal 60 s target.
-    return 60 if level <= 0 else min(900, 60 * 2 ** (level - 1))
+def recovery_hold(meta):
+    """Successes a recovery level must see before the reader tries the next faster one:
+    10 to 120, doubled by a refused try and halved by one that holds (D19)."""
+    hold = meta.get("recovery_hold", 10)
+    return hold if type(hold) is int and 10 <= hold <= 120 else 10
 
 
-def recovery_interval(meta):
-    return recovery_spacing(max(0, min(5, int(number(meta.get("rate_limit_failures"), 1)))))
+def recovery_spacing(level, target=60):
+    # Level 0 is the normal target (proving itself while still recovering); every
+    # level above it is really slower: 120/240/480/900/900 s.
+    return target if level <= 0 else min(900, 60 * 2 ** level)
+
+
+def recovery_interval(meta, target=60):
+    return recovery_spacing(max(0, min(5, int(number(meta.get("rate_limit_failures"), 1)))), target)
 
 
 def recorded_attempts(meta):
@@ -1180,7 +1226,7 @@ def trusted_server_retry(meta):
 
 
 def last_attempt_start(meta):
-    # Latest start or finish, so the floor is never shorter than 60 s after a refusal (D22).
+    # Latest start or finish, so the tap floor never starts before a refusal ended (D22).
     history = [max(number(a.get("started_at")), number(a.get("completed_at"))) for a in recorded_attempts(meta)]
     return max([number(meta.get("last_attempt_started_at"))] + history)
 
@@ -1217,6 +1263,8 @@ def log_request(name, attempted, meta=None, snap=None, deferred_by=None, deferre
         if name == "claude":
             row["level"] = int(number(meta.get("rate_limit_failures")))
             row["recovery_state"] = "recovering" if recovering(meta) else "normal"
+            row["hold"] = recovery_hold(meta)
+            row["probe"] = meta.get("recovery_probe") is True
         server = number(meta.get("server_retry_at"))
         row["server_retry_until"] = round(server, 3) if server > now else None
         for window, _, _ in WINDOW_FIELDS:
@@ -1292,11 +1340,15 @@ def provider_snapshot(name: str, fetch, *, credential_binding: str | None = None
         error = cached.get("error") or meta.get("current_failure")
         server = number(meta.get("server_retry_at"))
         if REFRESH_REASON == "manual":
-            # Manual honours real server backoff and, while recovering or
-            # failing, a 60 s floor since the last attempt; it bypasses the
-            # reader's own spacing. Healthy keeps the 5 s manual gate.
-            floor = (last_attempt_start(meta) + 60 if error or (name == "claude" and recovering(meta))
-                     else number(meta.get("next_manual_at")))
+            # Manual honours real server backoff and a floor since the last
+            # attempt: the current learned pace while Claude recovers, 60 s while
+            # failing; it bypasses the reader's own spacing. Healthy keeps the 5 s gate.
+            if name == "claude" and recovering(meta):
+                floor = last_attempt_start(meta) + recovery_interval(meta, interval)
+            elif error:
+                floor = last_attempt_start(meta) + 60
+            else:
+                floor = number(meta.get("next_manual_at"))
             deadline = max(server, floor)
             deferred_by = "server_retry" if server >= floor else "manual_floor"
         else:
@@ -1339,20 +1391,27 @@ def provider_snapshot(name: str, fetch, *, credential_binding: str | None = None
             meta["next_attempt_at"] = time.time() + interval
             complete = ATTEMPT.get("complete_acquisition", False)
             if name == "claude" and recovering(meta):
-                # Each complete success steps spacing down one level
-                # (900→480→240→120→60); exit needs level 0 and 3 successes.
+                # Learned pace (D19): a level holds for `hold` complete successes, then the
+                # reader tries one level faster (a probe; 900→480→240→120→target). A probe
+                # that also holds halves `hold`; exit needs the target to hold. `hold` stays.
                 level = meta.get("rate_limit_failures", 1)
+                hold = recovery_hold(meta)
+                probe = meta.get("recovery_probe") is True
                 successes = meta.get("recovery_successes", 0) + 1 if complete else 0
+                leave = False
                 if complete:
-                    level = max(0, level - 1)
                     count_episode_success(meta)
-                meta.update(rate_limit_failures=level, recovery_successes=successes)
-                if level == 0 and successes >= 3:
-                    for k in ("rate_limit_failures", "recovery_next_at", "recovery_successes", "recovery_state"): meta.pop(k, None)
+                    if successes >= hold:
+                        if probe: hold, probe = max(10, hold // 2), False
+                        if level > 0: level, successes, probe = level - 1, 0, True
+                        else: leave = True
+                meta.update(rate_limit_failures=level, recovery_successes=successes, recovery_hold=hold, recovery_probe=probe)
+                if leave:
+                    for k in ("rate_limit_failures", "recovery_next_at", "recovery_successes", "recovery_state", "recovery_probe"): meta.pop(k, None)
                     close_throttle(meta)
                 else:
                     meta["recovery_state"] = "recovering"
-                    meta["recovery_next_at"] = time.time() + recovery_interval(meta)
+                    meta["recovery_next_at"] = time.time() + recovery_interval(meta, interval)
                     meta["next_attempt_at"] = max(meta["next_attempt_at"], meta["recovery_next_at"])
             elif name != "claude": meta.pop("rate_limit_failures", None)
             if name == "grok":
@@ -1401,7 +1460,7 @@ def codex_weekly_snapshot(home: Path, trigger: str) -> dict | None:
                     fresh.update({window + "_fetched_at": fresh["fetched_at"], window + "_observed_at": fresh["fetched_at"],
                                   window + "_freshness_basis": basis, window + "_reading_source": source,
                                   window + "_account": fresh.get("active_account"), window + "_reset_acquired_at": fresh["fetched_at"]})
-            ATTEMPT["complete_acquisition"] = all(window_fresh(fresh, w, 60) for w, _, _ in WINDOW_FIELDS)
+            ATTEMPT["complete_acquisition"] = all(window_fresh(fresh, w, 65) for w, _, _ in WINDOW_FIELDS)
             return merge_acquisition(path, fresh, started)
         return None
     return provider_snapshot("codex", fetch)
@@ -2175,7 +2234,7 @@ def fetch_claude_weekly() -> dict | None:
         record_fetch_error(path, "account_mismatch", 120, started_at)
         return None
     snap["active_account"] = current_account
-    ATTEMPT["complete_acquisition"] = all(window_fresh(snap, w, 60) for w, _, _ in WINDOW_FIELDS)
+    ATTEMPT["complete_acquisition"] = all(window_fresh(snap, w, 65) for w, _, _ in WINDOW_FIELDS)
     snap["source"] = "usage_api"
     snap["credential_source"] = source
     # A sign-in or Desktop account change after the check above must not merge
@@ -2852,12 +2911,14 @@ def touch_card(name: str, *, weekly_when: str, grok_snapshot: dict | None = None
     interval = poll_interval(snap, meta, provider=provider)
     card["recovery_state"] = "recovering" if provider == "claude" and recovering(meta) else "normal"
     card["recovery_successes"] = int(number(meta.get("recovery_successes")))
-    card["request_interval_seconds"] = recovery_interval(meta) if card["recovery_state"] == "recovering" else interval
+    # The pace the reader is allowed now: the target, or the learned spacing while Claude recovers.
+    pace = recovery_interval(meta, interval) if card["recovery_state"] == "recovering" else interval
+    card["request_interval_seconds"] = pace
     attempts = recorded_attempts(meta)
     card["diagnostics"] = {k: meta[k] for k in ("current_failure", "last_failure") if k in meta}
     if "attempts" in meta:
         card["diagnostics"]["attempts"] = attempts
-    card["poll_interval_seconds"] = interval
+    card["poll_interval_seconds"] = pace
     card["next_refresh_at"] = provider_deadline(snap, meta, interval)
     card["request"] = REQUESTS.get(provider) or {"reason": "cache-only" if CACHE_ONLY else REFRESH_REASON,
                                                   "attempted": False, "deferred_by": None, "deferred_until": None}
@@ -2881,7 +2942,7 @@ def touch_card(name: str, *, weekly_when: str, grok_snapshot: dict | None = None
         card[window]["freshness_basis"] = snap.get(window + "_freshness_basis", "unknown")
         card[window]["reading_source"] = snap.get(window + "_reading_source", "cache")
         retained = provider == "grok" and bool(error or meta.get("current_failure"))
-        card[window]["is_fresh"] = window_fresh(snap, window, interval) and not retained
+        card[window]["is_fresh"] = window_fresh(snap, window, fresh_limit(pace)) and not retained
         account = snap.get(window + "_account")
         card[window]["warning_account"] = account if account and account == snap.get("active_account") else None
         reasons = last_attempt.get("window_reasons")
@@ -2897,15 +2958,22 @@ def render_slots(payload: dict, home: Path, trigger: str) -> None:
     """Selected providers retain the original top-level slot keys."""
     if not CACHE_ONLY and SELECTED_PROVIDER != "grok":
         remember_claude_limits(payload.get("rate_limits"), payload)
-    cards = {}
+    # Every write of this run happens first, then the stamp, then the card reads: a write by
+    # another process after the stamp changes the folder's stamp, so the app re-reads it.
     if SELECTED_PROVIDER in ("all", "claude"):
         claude_weekly_snapshot(trigger)
-        cards["week"] = touch_card("Claude", weekly_when="none")
     if SELECTED_PROVIDER in ("all", "codex"):
         codex_weekly_snapshot(home, trigger)
+    grok = grok_weekly_snapshot(home) if SELECTED_PROVIDER in ("all", "grok") else None
+    stamp = cache_stamp()
+    cards = {}
+    if SELECTED_PROVIDER in ("all", "claude"):
+        cards["week"] = touch_card("Claude", weekly_when="none")
+    if SELECTED_PROVIDER in ("all", "codex"):
         cards["codex"] = touch_card("Codex", weekly_when="day")
     if SELECTED_PROVIDER in ("all", "grok"):
-        cards["grok"] = touch_card("Grok", weekly_when="none", grok_snapshot=grok_weekly_snapshot(home))
+        cards["grok"] = touch_card("Grok", weekly_when="none", grok_snapshot=grok)
+    cards["cache_stamp"] = stamp
     print(json.dumps(cards, ensure_ascii=False))
 
 

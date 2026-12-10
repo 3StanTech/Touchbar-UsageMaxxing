@@ -197,9 +197,13 @@ private struct Meter {
     func fresh(at now: TimeInterval, interval: TimeInterval) -> Bool {
         guard isFresh, let date = fetchedAt, !expired else { return false }
         let age = now - date.timeIntervalSince1970
-        return age >= 0 && age <= interval + 5 && (resetsAt.map { $0 > now } ?? true)
+        return age >= 0 && age <= freshLimit(interval) && (resetsAt.map { $0 > now } ?? true)
     }
 }
+
+/// A reading is fresh while it is as new as the reader's allowed pace (plus 5 s), and never once it
+/// is older than the 5-minute freshness target, however slow that pace is.
+func freshLimit(_ interval: TimeInterval) -> TimeInterval { min(interval + 5, 300) }
 
 /// Grok's per-product share of the weekly allowance, from the reader's `grok.products` card.
 private struct ProductUsage {
@@ -744,7 +748,7 @@ private func pageModel(_ key: String, _ provider: Provider, width: CGFloat, now:
     // The product share ages on the same clock and freshness target as the weekly meter.
     let productsStale = products.map { products in
         guard products.isFresh, let stamp = products.fetchedAt?.timeIntervalSince1970 else { return true }
-        return now - stamp < 0 || now - stamp > provider.pollInterval + 5
+        return now - stamp < 0 || now - stamp > freshLimit(provider.pollInterval)
     } ?? false
     page.after = [weekPart]
     // A stale share shows its own age after the legend; the total's age would repeat it.
@@ -1163,7 +1167,7 @@ private final class UsageStripView: NSView {
             var stamps = row.windows.compactMap { $0.1.fetchedAt?.timeIntervalSince1970 }
             if let stamp = row.products?.fetchedAt?.timeIntervalSince1970 { stamps.append(stamp) }
             moments += row.windows.compactMap { $0.1.resetsAt }
-            moments += stamps.flatMap { [$0, $0 + row.pollInterval + 5 + 0.001] }
+            moments += stamps.flatMap { [$0, $0 + freshLimit(row.pollInterval) + 0.001] }
         }
         return moments.filter { $0 > now }.min() ?? floor(now) + 1
     }
@@ -1473,6 +1477,17 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     private var cacheDebounce: DispatchWorkItem?
     private var observingCache = false
     private var cacheObservationPending = false
+    /// Cache-file metadata (name → `inode size mtime_ns`) behind what the strip shows, as the reader
+    /// reported it; a folder event whose current metadata matches needs no re-read (D6: never opened).
+    private var appliedCacheStamp: [String: String]?
+    /// The Desktop history lives outside the cache folder, so its change always re-reads.
+    private var forceCacheRead = false
+    // Re-reads the stamp made unnecessary since the last logged cache-observed row.
+    private var gatedLaunches = 0
+    // Hourly cross-check of reader launches against a `ps` count.
+    private var gateWindowStart = Date().timeIntervalSince1970
+    private var windowGated = 0
+    private var windowLaunched = 0
     private var notifications = UsageNotifications(ledgerURL: Runtime.ledger)
     private var notificationItem: NSMenuItem?
     private var visible = false
@@ -2131,6 +2146,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
             let stamp = self.desktopFileStamp(history)
             if stamp != self.desktopStamp {
                 self.desktopStamp = stamp
+                self.forceCacheRead = true
                 self.debounceCacheObservation()
             }
         }
@@ -2145,6 +2161,63 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         return DesktopStamp(inode: inode, modified: modified, bytes: bytes)
     }
 
+    /// Records what a reader run's cards reflect. A single-provider run covers only that provider's
+    /// files: the others keep the metadata of the run that last applied them, so a write by another
+    /// process to them during this run still differs and is re-read.
+    private func recordStamp(_ stamp: [String: String]?, provider: String) {
+        guard let stamp else { return }
+        guard provider != "all" else { appliedCacheStamp = stamp; return }
+        var merged = (appliedCacheStamp ?? [:]).filter { Self.stampOwner($0.key) != provider }
+        for (name, value) in stamp where Self.stampOwner(name) == provider { merged[name] = value }
+        appliedCacheStamp = merged
+    }
+
+    private func countLaunch() {
+        windowLaunched += 1
+        noteLaunchWindow()
+    }
+
+    /// At most one `cache-gate` row an hour (D10): gated re-reads and reader launches since the last.
+    private func noteLaunchWindow() {
+        let now = Date().timeIntervalSince1970
+        guard now - gateWindowStart >= 3600 || now < gateWindowStart else { return }
+        event("cache-gate", detail: "gated=\(windowGated) launched=\(windowLaunched)")
+        gateWindowStart = now
+        windowGated = 0
+        windowLaunched = 0
+    }
+
+    /// Which provider's run writes a cache file; nil for files no single provider owns.
+    nonisolated private static func stampOwner(_ name: String) -> String? {
+        if name.hasPrefix("statusline-claude-") { return "claude" }
+        if name.hasPrefix("statusline-codex-") { return "codex" }
+        if name.hasPrefix("statusline-grok-") || name.hasPrefix("statusline-weekly.json") { return "grok" }
+        return nil
+    }
+
+    /// The reader's `cache_stamp` definition from file metadata alone (lstat; no file is opened).
+    nonisolated private static func cacheStamp() -> [String: String] {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: Runtime.cache) else { return [:] }
+        var result: [String: String] = [:]
+        for name in names where name.hasPrefix("statusline-") && name.hasSuffix(".json") {
+            var info = stat()
+            guard lstat(Runtime.cache + "/" + name, &info) == 0 else { continue }
+            let modified = Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec)
+            result[name] = "\(info.st_ino) \(info.st_size) \(modified)"
+        }
+        return result
+    }
+
+    nonisolated private static func parseStamp(_ raw: Any?) -> [String: String]? {
+        guard let text = raw as? String else { return nil }
+        var result: [String: String] = [:]
+        for line in text.split(separator: "\n") {
+            guard let space = line.firstIndex(of: " ") else { continue }
+            result[String(line[..<space])] = String(line[line.index(after: space)...])
+        }
+        return result
+    }
+
     private func debounceCacheObservation() {
         cacheDebounce?.cancel()
         let task = DispatchWorkItem { [weak self] in self?.observeCache() }
@@ -2153,15 +2226,28 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     }
 
     private func observeCache() {
-        guard cacheReady, !observingCache else { cacheObservationPending = true; return }
+        // The app's own refresh writes several files over its run; decide once it reports its stamp.
+        guard cacheReady, !observingCache, inFlight.isEmpty else { cacheObservationPending = true; return }
+        if !forceCacheRead, let applied = appliedCacheStamp, Self.cacheStamp() == applied {
+            gatedLaunches += 1
+            windowGated += 1
+            #if PROVIDER_TEST
+            event("cache-skip", detail: "gated=\(gatedLaunches)")
+            #endif
+            noteLaunchWindow()
+            return
+        }
+        forceCacheRead = false
         observingCache = true
+        countLaunch()
         let started = Date().timeIntervalSince1970
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let slots = Self.readSlots(provider: "all", reason: "automatic", cacheOnly: true)
+            let output = Self.readSlots(provider: "all", reason: "automatic", cacheOnly: true)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.observingCache = false
-                if let slots {
+                self.recordStamp(output?.stamp, provider: "all")
+                if let slots = output?.slots {
                     let now = Date().timeIntervalSince1970
                     let before = self.usageView?.displaySignature(now: now)
                     self.applySlots(slots)
@@ -2170,8 +2256,9 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
                     }
                     // Logged only when what the strip or a page shows changed; quiet re-reads are counted.
                     if self.usageView?.displaySignature(now: now) != before {
-                        self.event("cache-observed", detail: "skipped=\(self.quietCacheReads)")
+                        self.event("cache-observed", detail: "skipped=\(self.quietCacheReads) gated=\(self.gatedLaunches)")
                         self.quietCacheReads = 0
+                        self.gatedLaunches = 0
                     } else {
                         self.quietCacheReads += 1
                     }
@@ -2189,11 +2276,13 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     }
 
     private func loadCache() {
+        countLaunch()
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let slots = Self.readSlots(provider: "all", reason: "automatic", cacheOnly: true)
+            let output = Self.readSlots(provider: "all", reason: "automatic", cacheOnly: true)
             DispatchQueue.main.async {
                 guard let self else { return }
-                if let slots { self.applySlots(slots); self.event("cache-render") }
+                self.recordStamp(output?.stamp, provider: "all")
+                if let slots = output?.slots { self.applySlots(slots); self.event("cache-render") }
                 self.cacheReady = true
                 if self.cacheObservationPending {
                     self.cacheObservationPending = false
@@ -2233,11 +2322,14 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         runningReason[provider] = reason
         runningStarted[provider] = Date()
         event("refresh-start", provider: provider, detail: reason)
+        countLaunch()
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let slots = Self.readSlots(provider: provider, reason: reason)
+            let output = Self.readSlots(provider: provider, reason: reason)
+            let slots = output?.slots
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.inFlight.remove(provider)
+                self.recordStamp(output?.stamp, provider: provider)
                 self.runningReason.removeValue(forKey: provider)
                 self.runningStarted.removeValue(forKey: provider)
                 self.usageView?[slotKey(provider)].loading = false
@@ -2264,6 +2356,11 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
                     self.event("refresh-timeout", provider: provider, detail: "failed/unknown; cache retained")
                     self.resolveTaps(provider, row: nil)
                     self.scheduleProvider(provider, row: nil); self.updateHealth()
+                }
+                // Folder events during the run waited for its stamp; the gate decides now.
+                if self.cacheObservationPending {
+                    self.cacheObservationPending = false
+                    self.debounceCacheObservation()
                 }
                 let queuedShow = self.pendingWhilePaused.remove(provider) != nil
                 if let next = self.pending.removeValue(forKey: provider) ?? (queuedShow ? "automatic" : nil) {
@@ -2299,7 +2396,13 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         }
     }
 
-    nonisolated private static func readSlots(provider selected: String, reason: String, cacheOnly: Bool = false) -> [String: Provider]? {
+    /// The cards a reader run printed and the cache stamp it took before reading them.
+    private struct ReaderOutput {
+        var slots: [String: Provider]
+        var stamp: [String: String]?
+    }
+
+    nonisolated private static func readSlots(provider selected: String, reason: String, cacheOnly: Bool = false) -> ReaderOutput? {
         var arguments = ["--format", "slots", "--provider", selected, "--refresh-reason", reason]
         if cacheOnly { arguments.append("--cache-only") }
         #if PROVIDER_TEST
@@ -2309,7 +2412,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         var result: [String: Provider] = [:]
         for key in usageProviders.map(slotKey) { if let row = provider(obj[key]) { result[key] = row } }
-        return result.isEmpty ? nil : result
+        return result.isEmpty ? nil : ReaderOutput(slots: result, stamp: parseStamp(obj["cache_stamp"]))
     }
 
     nonisolated private static func provider(_ raw: Any?) -> Provider? {
