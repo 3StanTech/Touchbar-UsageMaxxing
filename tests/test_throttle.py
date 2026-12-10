@@ -373,19 +373,26 @@ def s5(root):
     f = Fixture(SCRIPT, root, 's5-fixture'); trace = []; clock = 0.0; accepted_at = 0.0
     try:
         f.command('claude')  # a healthy reading at virtual time 0
+        done = meta(f)['attempts'][-1]['completed_at']  # completion of the request just made
+        assert len(reqs(f)) == 1
 
         def attempt(gap, number):
-            nonlocal clock, accepted_at
+            nonlocal clock, accepted_at, done
             card = f.command('claude', only=True)['week']
-            completed = meta(f)['attempts'][-1]['completed_at']
-            clock += max(0.0, card['next_refresh_at'] - completed)  # the wait the reader chose
+            # The card's deadline must belong to the request just made, never to an older one.
+            assert card['last_attempt_completed_at'] == done, (number, card['last_attempt_completed_at'], done)
+            clock += max(0.0, card['next_refresh_at'] - done)  # the wait the reader chose
             before = meta(f)
             level, hold, probe = int(before.get('rate_limit_failures', 0)), before.get('recovery_hold', 10), before.get('recovery_probe') is True
             refuse = clock - accepted_at < gap - 0.5
             f.sequence['claude'] = [{'status': 429, 'retry': 0} if refuse else {}]
             f.advance(age=1000); expire_gates(f)
+            made = len(reqs(f))
             slot = f.command('claude')['week']
-            assert slot['request']['attempted'], (number, slot['request'])
+            assert slot['request']['attempted'] and len(reqs(f)) == made + 1, (number, slot['request'])
+            latest = meta(f)['attempts'][-1]['completed_at']
+            assert latest > done, (number, latest, done)  # a new completion record for this request
+            done = latest
             if not refuse: accepted_at = clock
             after = meta(f)
             row = {'attempt': number, 'clock': round(clock, 1), 'level': level, 'hold': hold, 'probe': probe,
