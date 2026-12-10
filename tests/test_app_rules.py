@@ -75,6 +75,13 @@ outcome = lambda rows: [(row['case'], row['eligible'], row['schedules']) for row
 check('corrupt notification ledger is moved aside and replaced',
       repaired is not None and actual is not None and len(aside) == 1 and aside[0].read_text() == '{corrupt'
       and repaired[0].get('repaired') == aside[0].name and outcome(repaired) == outcome(actual), r.stderr or repaired)
+# A second repair right after the first (same second, as a quick restart would be) keeps both copies.
+(OUT / 'notification-rules/rules-ledger.json').write_text('{corrupt again')
+r, again = run('notification-rules', {'cases': cases}, 'notification-rules')
+asides = {f.name: f.read_text() for f in (OUT / 'notification-rules').glob('rules-ledger.json.corrupt-*')}
+check('a repeated repair in the same second does not collide with the earlier copy',
+      again is not None and sorted(asides.values()) == ['{corrupt', '{corrupt again'] and asides.get(again[0].get('repaired')) == '{corrupt again',
+      r.stderr or asides)
 legacy_id = f'usage-limit.claude.five_hour.{int(reset)}'
 old_schedule = now - 30
 legacy_cases = [

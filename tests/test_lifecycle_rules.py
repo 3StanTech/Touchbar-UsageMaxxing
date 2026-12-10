@@ -63,17 +63,32 @@ scenarios = [
 ]
 
 # argv cache: a stable table of 500 processes over 10 scans; then one pid reused, one gone and
-# one exec'd in place (same pid and start time, new executable); unreadable argv is retried.
+# one exec'd in place (same pid and start time, new exec version); unreadable argv is retried.
+# A process whose exec version cannot be read is read on every scan and never cached.
 NAMES = ['claude', 'codex', 'grok', 'zsh', 'node']
-table = [{'pid': 1000 + i, 'start': 5_000_000 + i, 'image': NAMES[i % 5], 'name': NAMES[i % 5]} for i in range(500)]
-changed = {1001: {'start': 5_000_000 + 1 + 99, 'image': 'node', 'name': 'node'},   # pid reused
-           1003: {'image': 'claude', 'name': 'claude'}}                             # zsh exec'd claude
+table = [{'pid': 1000 + i, 'start': 5_000_000 + i, 'version': 70_000 + i, 'name': NAMES[i % 5]} for i in range(500)]
+changed = {1001: {'start': 5_000_000 + 1 + 99, 'version': 90_001, 'name': 'node'},  # pid reused
+           1003: {'version': 90_003, 'name': 'claude'}}                              # zsh exec'd claude
 after = [dict(row, **changed.get(row['pid'], {})) for row in table if row['pid'] != 1002]
-newcomer = {'pid': 2000, 'start': 6_000_000, 'image': 'claude', 'name': 'claude'}
-unreadable = after + [dict(newcomer, name=None)]                                    # its argv read fails once
+newcomer = {'pid': 2000, 'start': 6_000_000, 'version': 90_100, 'name': 'claude'}
+unreadable = after + [dict(newcomer, name=None)]                                     # its argv read fails once
 scenarios.append({'name': 'argv cache', 'kind': 'scan-cache', 'scans': [table] * 10 + [after, after, unreadable, after + [newcomer]]})
+scenarios.append({'name': 'argv cache without version', 'kind': 'scan-cache', 'scans': [[{'pid': 3000, 'start': 1, 'name': 'claude'}]] * 3})
+
+# The real scanner path against a live process that execs the same interpreter twice under new
+# argv[0] names (pid, start time and executable name all stay the same), as `claude` does when it
+# runs its own `ugrep`. zsh, because it execs directly (python's framework stub re-execs itself).
+# Execs at about 0.8 s and 1.6 s; sampled every 0.1 s for 2.6 s.
+EXEC_CHILD = OUT / 'exec-child.zsh'
+EXEC_CHILD.write_text(
+    'stage=$1\n'
+    'if (( stage < 2 )); then sleep 0.8; names=(claude probe-done); exec -a ${names[stage+1]} /bin/zsh -f $0 $((stage + 1)); fi\n'
+    'sleep 3\n')
+child = subprocess.Popen(['probe-wrapper', '-f', str(EXEC_CHILD), '0'], executable='/bin/zsh')
+scenarios.append({'name': 'native exec', 'kind': 'native-names', 'pid': child.pid, 'rounds': 26, 'interval': 0.1})
 
 r, out = run(scenarios, 'rules')
+child.kill(); child.wait()
 check('lifecycle rules run', r.returncode == 0, r.stderr or r.returncode)
 
 
@@ -108,21 +123,63 @@ check('argv is read once per process: 500 reads, then none for 9 scans',
       [s['reads'] for s in scans[:10]] == [500] + [0] * 9 and all(s['namesMatch'] for s in scans), scans[:10])
 check('a reused pid and an exec in place are read again; a vanished pid is dropped',
       len(scans) == 14 and scans[10]['reads'] == 2 and scans[10]['cached'] == 499 and scans[11]['reads'] == 0, scans[10:12])
+check('a process without a readable exec version is read on every scan and never cached',
+      [(s['reads'], s['cached']) for s in out.get('argv cache without version', {}).get('scans', [])] == [(1, 0)] * 3,
+      out.get('argv cache without version'))
+native = out.get('native exec', {}).get('names')
+check('the live scanner sees each exec of the same executable under a new argv[0], with no stale name',
+      native == ['probe-wrapper', 'claude', 'probe-done'], native)
 check('a failed argv read is not cached: it is retried until it succeeds',
       len(scans) == 14 and scans[12]['reads'] == 1 and scans[12]['cached'] == 499 and scans[13]['reads'] == 1 and scans[13]['cached'] == 500, scans[12:])
 
 # Launcher log: append and rotate above the size limit, keeping one older file.
-state_root = OUT / 'log-state'
-r, out = run([{'name': 'log', 'kind': 'log', 'count': 60}], 'log', {'USAGETOUCHBAR_STATE_ROOT': str(state_root), 'USAGETOUCHBAR_TEST_LOG_MAX_BYTES': '4096'})
-logs = sorted((state_root / 'logs').glob('launcher.jsonl*'))
+CAP = 4096
+LOG_ENV = {'USAGETOUCHBAR_TEST_LOG_MAX_BYTES': str(CAP)}
+
+
+def log_run(tag, count, prepare=None):
+    state_root = OUT / tag
+    (state_root / 'logs').mkdir(parents=True, exist_ok=True)
+    if prepare: prepare(state_root / 'logs')
+    r, _ = run([{'name': 'log', 'kind': 'log', 'count': count}], tag, {**LOG_ENV, 'USAGETOUCHBAR_STATE_ROOT': str(state_root)})
+    return r, state_root / 'logs'
+
+
+r, log_dir = log_run('log-state', 60)
+logs = sorted(log_dir.glob('launcher.jsonl*'))
 lines = {f.name: f.read_text().splitlines() for f in logs}
 valid = all(json.loads(line)['event'] == 'test-row' for rows in lines.values() for line in rows)
 generations = [json.loads(line)['generation'] for name in ('launcher.jsonl.1', 'launcher.jsonl') for line in lines.get(name, [])]
+longest = max((len(line) + 1 for rows in lines.values() for line in rows), default=0)
+rotated = log_dir / 'launcher.jsonl.1'
 check('launcher log rotates at its size limit, keeps one older file, every line valid JSON, newest rows kept in order',
       r.returncode == 0 and [f.name for f in logs] == ['launcher.jsonl', 'launcher.jsonl.1'] and valid
-      and all(lines[f.name] and f.stat().st_size <= 4096 for f in logs)
+      and all(lines[f.name] and f.stat().st_size <= CAP for f in logs)
       and generations == list(range(60 - len(generations), 60)),
       r.stderr or {k: len(v) for k, v in lines.items()})
+check('the older file was full when it rotated (one more row would have passed the limit)',
+      rotated.exists() and rotated.stat().st_size + longest > CAP, rotated.exists() and (rotated.stat().st_size, longest))
+
+# A row cut short earlier (a killed launcher, or a cut that failed) is closed before the next row.
+TORN = '{"event":"torn'
+r, log_dir = log_run('log-torn', 2, lambda d: (d / 'launcher.jsonl').write_text(TORN))
+torn_lines = (log_dir / 'launcher.jsonl').read_text().splitlines()
+check('a torn last line is ended before the next row, so new rows stay whole',
+      r.returncode == 0 and torn_lines[0] == TORN and len(torn_lines) == 3
+      and all(json.loads(line)['event'] == 'test-row' for line in torn_lines[1:]), r.stderr or torn_lines)
+
+# A symlink at the log path is never written through, even when it points inside the test root.
+target = OUT / 'log-link-target.txt'
+target.write_text('')
+r, log_dir = log_run('log-link', 1, lambda d: (d / 'launcher.jsonl').symlink_to(target))
+check('a symlinked launcher log is not written through',
+      r.returncode == 0 and target.read_text() == '' and (log_dir / 'launcher.jsonl').is_symlink(), r.stderr or target.read_text())
+
+# A state root outside the test root is refused before anything is created there.
+outside = Path('/private/tmp') / f'usage-touchbar-guard-{os.getpid()}'
+r, _ = run([{'name': 'log', 'kind': 'log', 'count': 1}], 'log-outside', {**LOG_ENV, 'USAGETOUCHBAR_STATE_ROOT': str(outside)})
+check('a log state root outside the test root is refused and left uncreated',
+      r.returncode != 0 and not outside.exists(), r.returncode)
 
 (OUT / 'lifecycle-rules-results.json').write_text(json.dumps({'checks': results}, indent=2))
 failed = [x for x in results if x['result'] != 'pass']

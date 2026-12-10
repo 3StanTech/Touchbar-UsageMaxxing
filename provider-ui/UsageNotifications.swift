@@ -95,17 +95,18 @@ struct UsageWarningLedger: Codable {
         guard FileManager.default.fileExists(atPath: url.path) else { return UsageWarningLedger() }
         return try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
     }
-    /// A ledger that exists but does not decode is copied aside as `<name>.corrupt-<unix seconds>`
-    /// and atomically replaced by a fresh one, so warnings keep working; a warning for the current
-    /// window may repeat once. Until the replacement lands the corrupt file stays in place, so an
-    /// interrupted repair is repeated at the next start. A file that cannot be read, copied or
-    /// replaced still throws.
+    /// A ledger that exists but does not decode is copied aside as
+    /// `<name>.corrupt-<unix seconds>-<random>` and atomically replaced by a fresh one, so warnings
+    /// keep working; a warning for the current window may repeat once. Until the replacement lands
+    /// the corrupt file stays in place, so an interrupted repair is repeated at the next start, and
+    /// the random part keeps a repeat in the same second from colliding with the earlier copy.
+    /// A file that cannot be read, copied or replaced still throws.
     static func loadRepairing(_ url: URL) throws -> (ledger: UsageWarningLedger, repairedTo: URL?) {
         guard FileManager.default.fileExists(atPath: url.path) else { return (UsageWarningLedger(), nil) }
         let data = try Data(contentsOf: url)
         if let ledger = try? JSONDecoder().decode(Self.self, from: data) { return (ledger, nil) }
         let aside = url.deletingLastPathComponent()
-            .appendingPathComponent("\(url.lastPathComponent).corrupt-\(Int(Date().timeIntervalSince1970))")
+            .appendingPathComponent("\(url.lastPathComponent).corrupt-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(8))")
         try data.write(to: aside, options: .withoutOverwriting)
         let fresh = UsageWarningLedger()
         try fresh.save(url)

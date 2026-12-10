@@ -285,8 +285,14 @@ enum LifecycleRules {
             case "budget": results.append(["name": name, "steps": budget(scenario["events"] as! [[String: Any]])])
             case "commit": results.append(["name": name, "commits": commit(scenario["changes"] as! [String])])
             case "scan-cache": results.append(["name": name, "scans": scanCache(scenario["scans"] as! [[[String: Any]]])])
+            case "native-names":
+                results.append(["name": name, "names": nativeNames(pid: pid_t(scenario["pid"] as! Int), rounds: scenario["rounds"] as! Int,
+                                                                   interval: scenario["interval"] as! Double)])
             case "log":
-                _ = guarded(LifecycleEnvironment.logRoot.path)
+                // Every path the log rows touch must resolve inside the test root, including a
+                // log file or folder that is itself a symlink, before anything is created.
+                for path in [LifecycleEnvironment.stateRoot.path, LifecycleEnvironment.logRoot.path,
+                             LifecyclePaths.launcherLog.path, LifecyclePaths.launcherLog.path + ".1"] { _ = guarded(path) }
                 let count = scenario["count"] as! Int
                 for index in 0..<count {
                     LifecycleFiles.appendLauncherLog(event: "test-row", generation: index, providers: ["claude"], detail: String(repeating: "x", count: 200))
@@ -350,7 +356,23 @@ enum LifecycleRules {
         }
     }
 
-    // Each scan is a process table of (pid, start, name); the lookup counts the argv reads.
+    // The scanner's real per-process path (bsdinfo, exec version, cached argv read) against a live
+    // pid, sampled `rounds` times; consecutive repeats are folded, so an exec shows as a new name.
+    static func nativeNames(pid: pid_t, rounds: Int, interval: Double) -> [String] {
+        let scanner = ProcessScanner()
+        var seen = [String]()
+        for _ in 0..<rounds {
+            if let info = ProcessIdentity.bsdInfo(pid), let name = scanner.cachedLaunchName(pid: pid, info: info), seen.last != name {
+                seen.append(name)
+            }
+            Thread.sleep(forTimeInterval: interval)
+        }
+        return seen
+    }
+
+    // Each scan is a process table of rows {pid, start, version, name}: `version` is the exec
+    // version (leave it out for a process whose version cannot be read, which is never cached),
+    // `name` the argv[0] a read returns (leave it out for a failed read). Reads are counted.
     static func scanCache(_ scans: [[[String: Any]]]) -> [[String: Any]] {
         var cache = LaunchNameCache()
         return scans.map { table in
@@ -365,7 +387,7 @@ enum LifecycleRules {
             var correct = true
             for row in table {
                 let pid = pid_t(row["pid"] as! Int)
-                let found = cache.name(pid: pid, start: UInt64(row["start"] as! Int), image: row["image"] as? String ?? "",
+                let found = cache.name(pid: pid, start: UInt64(row["start"] as! Int), version: (row["version"] as? Int).map { Int32($0) },
                                        lookup: { reads += 1; return names[$0] })
                 correct = correct && found == names[pid]
             }
