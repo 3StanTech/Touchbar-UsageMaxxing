@@ -95,6 +95,8 @@ OS_MEMO: dict = {}
 OS_READS_FILE = None  # test mode only, set once the whole test config is validated
 CALLER = "touchbar"  # "statusline" for terminal status lines (any non-slots format)
 REQUEST_LOG_MAX_BYTES = 2_000_000
+PACE_TARGET = {}  # provider -> the 30/60 s target this run's gate used
+DESKTOP_PENDING = [False]  # a cache-only read saw a Desktop change it could not merge (lock busy)
 # The app bundles this reader; the app and terminal status lines share this cache.
 PRODUCTION_CACHE = Path.home() / "Library/Application Support/UsageTouchBar/cache"
 
@@ -513,7 +515,9 @@ def grok_refresh_state(meta, cached, binding):
     return meta
 
 
-def grok_weekly_snapshot(home: Path, *, terminal: bool = False, trigger: str = "state") -> dict:
+def grok_weekly_snapshot(home: Path, *, terminal: bool = False, trigger: str = "state", acquire: bool = True) -> dict:
+    """Grok's reading for this sign-in. `acquire=False` only reads it back (after the app's cache
+    stamp), so the card the app gets is never older than the stamp it records."""
     token, expiry = grok_sign_in(home)
     binding = grok_credential_binding(token)
     eligible = token is not None and grok_token_eligible(expiry, terminal=terminal)
@@ -530,7 +534,9 @@ def grok_weekly_snapshot(home: Path, *, terminal: bool = False, trigger: str = "
         ATTEMPT["credential_source"] = "fixture" if TEST_CONFIG is not None else "grok_auth_file"
         return fetch_grok_weekly(token, binding)
 
-    if eligible and not (terminal and fresh_legacy and trigger != "refresh_interval"):
+    if not acquire:
+        pass
+    elif eligible and not (terminal and fresh_legacy and trigger != "refresh_interval"):
         cached = provider_snapshot("grok", fetch, credential_binding=binding) or {}
     elif not terminal:
         note_request("grok", False)
@@ -646,10 +652,11 @@ def record_fetch_error(path: Path, error: str, wait: int, started_at: float, ser
         if manual and recovering(meta):
             # D22: a refused tap inside an episode does not raise the level, change the
             # learned hold or restart the long spacing; it breaks the success run and
-            # keeps the next request at least the current pace away.
+            # keeps the next request at least the current pace away (the pace this
+            # run's gate used).
             meta["recovery_successes"] = 0
             level = max(0, min(5, int(number(meta.get("rate_limit_failures"), 1))))
-            wait = max(wait, recovery_spacing(level, pace_target(meta)))
+            wait = max(wait, recovery_spacing(level, PACE_TARGET.get("claude", pace_target(meta))))
         else:
             failures = min(5, max(0, int(number(meta.get("rate_limit_failures")))) + 1)
             if meta.get("recovery_probe") is True:
@@ -1165,7 +1172,9 @@ def recovering(meta):
 
 def normalize_recovery(meta, cached):
     meta = dict(meta)
-    if "recovery_hold" in meta: meta["recovery_hold"] = recovery_hold(meta)
+    # Metadata written before the learned pace has no hold; its deadlines used the old spacing.
+    legacy = "recovery_hold" not in meta
+    if not legacy: meta["recovery_hold"] = recovery_hold(meta)
     active = (cached.get("error") == "rate_limited" or recovering(meta)
               or meta.get("recovery_state") not in (None, "normal")
               or ("rate_limit_failures" in meta and meta["rate_limit_failures"] != 0))
@@ -1178,8 +1187,10 @@ def normalize_recovery(meta, cached):
     meta.update(recovery_state="recovering", rate_limit_failures=level, recovery_successes=successes,
                 recovery_hold=recovery_hold(meta), recovery_probe=meta.get("recovery_probe") is True)
     # Reconstruct from real persisted evidence, never from each cache read's time.
+    # A refusal's own deadline is already set; one recorded under the earlier ladder still waits
+    # the current spacing.
     evidence = max(number(cached.get("error_at")), number(cached.get("fetched_at")))
-    if cached.get("error") != "rate_limited":
+    if cached.get("error") != "rate_limited" or legacy:
         meta["recovery_next_at"] = max(number(meta.get("recovery_next_at")), evidence + recovery_spacing(level, pace_target(meta)))
     return meta
 
@@ -1337,6 +1348,7 @@ def provider_snapshot(name: str, fetch, *, credential_binding: str | None = None
         if name == "claude": meta = normalize_recovery(meta, cached)
         now = time.time()
         interval = poll_interval(cached, meta, provider=name)
+        PACE_TARGET[name] = interval
         error = cached.get("error") or meta.get("current_failure")
         server = number(meta.get("server_retry_at"))
         if REFRESH_REASON == "manual":
@@ -1403,7 +1415,8 @@ def provider_snapshot(name: str, fetch, *, credential_binding: str | None = None
                     count_episode_success(meta)
                     if successes >= hold:
                         if probe: hold, probe = max(10, hold // 2), False
-                        if level > 0: level, successes, probe = level - 1, 0, True
+                        # Only a step to a faster pace is a probe (levels 4 and 5 are both 900 s).
+                        if level > 0: level, successes, probe = level - 1, 0, recovery_spacing(level - 1) < recovery_spacing(level)
                         else: leave = True
                 meta.update(rate_limit_failures=level, recovery_successes=successes, recovery_hold=hold, recovery_probe=probe)
                 if leave:
@@ -1853,7 +1866,7 @@ def observe_desktop(path, stamp=None):
     """Observe Desktop and record the files and active account it saw. The stamp
     is taken first, so a change during observation is seen by the next read."""
     OS_READS["desktop_observe"] += 1
-    observe_claude_desktop(path, desktop_stamp() if stamp is None else stamp)
+    return observe_claude_desktop(path, desktop_stamp() if stamp is None else stamp)
 
 
 def observe_desktop_if_changed(path):
@@ -1866,7 +1879,8 @@ def observe_desktop_if_changed(path):
     if stored.get("stamp") == stamp and "active_account" in stored and (account is None or isinstance(account, str)):
         CLAUDE_ACTIVE_ACCOUNT = account
         return
-    observe_desktop(path, stamp)
+    if not observe_desktop(path, stamp):
+        DESKTOP_PENDING[0] = True
 
 
 def oauth_access(oauth: dict | None) -> str | None:
@@ -2964,8 +2978,10 @@ def render_slots(payload: dict, home: Path, trigger: str) -> None:
         claude_weekly_snapshot(trigger)
     if SELECTED_PROVIDER in ("all", "codex"):
         codex_weekly_snapshot(home, trigger)
-    grok = grok_weekly_snapshot(home) if SELECTED_PROVIDER in ("all", "grok") else None
+    if SELECTED_PROVIDER in ("all", "grok"):
+        grok_weekly_snapshot(home)
     stamp = cache_stamp()
+    grok = grok_weekly_snapshot(home, acquire=False) if SELECTED_PROVIDER in ("all", "grok") else None
     cards = {}
     if SELECTED_PROVIDER in ("all", "claude"):
         cards["week"] = touch_card("Claude", weekly_when="none")
@@ -2974,6 +2990,8 @@ def render_slots(payload: dict, home: Path, trigger: str) -> None:
     if SELECTED_PROVIDER in ("all", "grok"):
         cards["grok"] = touch_card("Grok", weekly_when="none", grok_snapshot=grok)
     cards["cache_stamp"] = stamp
+    if DESKTOP_PENDING[0]:
+        cards["desktop_pending"] = True  # the app retries shortly
     print(json.dumps(cards, ensure_ascii=False))
 
 

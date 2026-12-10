@@ -1494,6 +1494,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     private var gateWindowStart = Date().timeIntervalSince1970
     private var windowGated = 0
     private var windowLaunched = 0
+    private var freshnessTimer: Timer?
     private var notifications = UsageNotifications(ledgerURL: Runtime.ledger)
     private var notificationItem: NSMenuItem?
     private var visible = false
@@ -2090,6 +2091,29 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         }
         evaluateWarnings()
         updateHealth()
+        armFreshness()
+    }
+
+    /// The strip and the menu turn a reading stale at its freshness boundary (pace + 5 s, at most
+    /// 5 minutes), not at the next minute tick.
+    private func armFreshness() {
+        freshnessTimer?.invalidate()
+        freshnessTimer = nil
+        guard let view = usageView else { return }
+        let now = Date().timeIntervalSince1970
+        let boundaries = [view.claude, view.codex, view.grok].flatMap { row in
+            row.windows.compactMap { $0.1.fetchedAt?.timeIntervalSince1970 }.map { $0 + freshLimit(row.pollInterval) + 0.01 }
+        }
+        guard let next = boundaries.filter({ $0 > now }).min() else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: next - now, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                self?.usageView?.needsDisplay = true
+                self?.updateHealth()
+                self?.armFreshness()
+            }
+        }
+        timer.tolerance = 0.5
+        freshnessTimer = timer
     }
 
     private func scheduleProvider(_ name: String, row: Provider?) {
@@ -2234,9 +2258,18 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     }
 
     private func observeCache() {
-        // The app's own refresh writes several files over its run; decide once it reports its stamp.
-        guard cacheReady, !observingCache, inFlight.isEmpty else { cacheObservationPending = true; return }
-        if !forceCacheRead, let applied = appliedCacheStamp, Self.cacheStamp() == applied {
+        guard cacheReady, !observingCache else { cacheObservationPending = true; return }
+        let current = Self.cacheStamp()
+        if !inFlight.isEmpty {
+            // A refresh in flight writes only its own provider's files over its run; those wait for
+            // the stamp it reports. A change to any other file (another reader) is read now, and
+            // so is a Desktop change unless Claude's own run, which observes Desktop, is in flight.
+            cacheObservationPending = true
+            let busy = inFlight
+            let others = { (stamp: [String: String]) in stamp.filter { !busy.contains(Self.stampOwner($0.key) ?? "") } }
+            let forced = forceCacheRead && !busy.contains("claude")
+            guard let applied = appliedCacheStamp, forced || others(current) != others(applied) else { return }
+        } else if !forceCacheRead, let applied = appliedCacheStamp, current == applied {
             gatedLaunches += 1
             windowGated += 1
             #if PROVIDER_TEST
@@ -2245,16 +2278,26 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
             noteLaunchWindow()
             return
         }
+        let forced = forceCacheRead
         forceCacheRead = false
         observingCache = true
         countLaunch()
         let started = Date().timeIntervalSince1970
+        #if PROVIDER_TEST
+        event("cache-launch", detail: "started=\(started)")
+        #endif
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let output = Self.readSlots(provider: "all", reason: "automatic", cacheOnly: true)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.observingCache = false
                 self.recordStamp(output?.stamp, provider: "all")
+                // A Desktop change this read could not merge (or a forced read that failed) is retried
+                // shortly; the folder may not change again to wake the gate.
+                if output?.desktopPending == true || (forced && output == nil) {
+                    self.forceCacheRead = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.debounceCacheObservation() }
+                }
                 if let slots = output?.slots {
                     let now = Date().timeIntervalSince1970
                     let before = self.usageView?.displaySignature(now: now)
@@ -2271,8 +2314,10 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
                         self.quietCacheReads += 1
                     }
                     #if PROVIDER_TEST
-                    // Every applied re-read, quiet or not, so a test knows one began after its write landed.
-                    self.event("cache-read", detail: "started=\(started)")
+                    // Every applied re-read, quiet or not, so a test knows one began after its write landed,
+                    // and the Codex values the strip now shows.
+                    let codex = self.usageView?.codex
+                    self.event("cache-read", detail: "started=\(started) codex=\(codex?.five.pct ?? -1)/\(codex?.week.pct ?? -1)")
                     #endif
                 }
                 if self.cacheObservationPending {
@@ -2408,6 +2453,8 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     private struct ReaderOutput {
         var slots: [String: Provider]
         var stamp: [String: String]?
+        /// The reader saw a Desktop change it could not merge (its cache lock was busy).
+        var desktopPending = false
     }
 
     nonisolated private static func readSlots(provider selected: String, reason: String, cacheOnly: Bool = false) -> ReaderOutput? {
@@ -2420,7 +2467,8 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         var result: [String: Provider] = [:]
         for key in usageProviders.map(slotKey) { if let row = provider(obj[key]) { result[key] = row } }
-        return result.isEmpty ? nil : ReaderOutput(slots: result, stamp: parseStamp(obj["cache_stamp"]))
+        return result.isEmpty ? nil : ReaderOutput(slots: result, stamp: parseStamp(obj["cache_stamp"]),
+                                                   desktopPending: obj["desktop_pending"] as? Bool ?? false)
     }
 
     nonisolated private static func provider(_ raw: Any?) -> Provider? {

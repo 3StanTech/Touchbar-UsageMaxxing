@@ -747,7 +747,7 @@ check("S6: on the Claude page any tap returns (even on the refresh half), and wi
 def recovering_claude(old_window):
     def prepare(fixture):
         fixture.rows.update(claude=(40, 20), codex=(12, 40), grok=(None, 10))
-        # One success, then a failed manual request: Claude recovers with a 60 s manual floor.
+        # One success, then a failed manual request (503, not a 429): Claude is failing, with the 60 s manual floor.
         fixture.sequence["claude"] = [{}, {"status": 503, "retry": None}]
         fixture.command("claude")
         fixture.command("claude", "manual")
@@ -790,13 +790,18 @@ log_writes = iter([(12, 55), (12, 55), (12, 70)])
 pending = {}
 
 
+def read_started(row):
+    """When a logged cache re-read (`cache-read started=<t> codex=<five>/<week>`) began."""
+    return float(re.search(r"started=([0-9.]+)", row["detail"]).group(1))
+
+
 def drive_log(rows, fixture):
     """One fixture write per poll, each after the app acknowledged a re-read that began after the
     previous write landed on disk; the scenario deadline bounds every wait."""
     if not any(r["event"] == "cache-render" for r in rows):
         return False
     if "written" in pending:
-        reads = [r for r in rows if r["event"] == "cache-read" and float(r["detail"].split("=")[1]) >= pending["written"]]
+        reads = [r for r in rows if r["event"] == "cache-read" and read_started(r) >= pending["written"]]
         if not reads:
             return False
         steps.append(len([r for r in rows if r["event"] == "cache-observed"]))
@@ -863,14 +868,13 @@ def started_fixture(fixture):
 
 _, _, events = launch("cache-gate", [{"after": 0.01, "providers": ["claude", "codex", "grok"]}], drive_gate, timeout=30, prepare=started_fixture)
 quiet = events[:gate.get("quiet_rows", 0)]
-check("S3a: after the app's own refreshes no cache re-read begins and the gate skips at least once",
-      "quiet_rows" in gate and not any(r["event"] == "cache-read" for r in quiet) and any(r["event"] == "cache-skip" for r in quiet),
+check("S3a: after the app's own refreshes no cache re-read is launched and the gate skips at least once",
+      "quiet_rows" in gate and not any(r["event"] in ("cache-launch", "cache-read") for r in quiet) and any(r["event"] == "cache-skip" for r in quiet),
       [(r["event"], r["provider"], r["detail"]) for r in quiet])
-reads = [r for r in events if r["event"] == "cache-read" and float(r["detail"].split("=")[1]) >= gate.get("written", 1e18)]
-landed = [r for r in events if r["event"] == "cache-observed" and r["time"] >= gate.get("written", 1e18)]
-check("S3b: another reader's Codex card, written while nothing is in flight, is re-read within 1 s and shown",
-      len(reads) == 1 and reads[0]["time"] - gate["written"] <= 1 and landed != [],
-      {"reads": reads, "observed": landed, "written": gate.get("written")})
+reads = [r for r in events if r["event"] == "cache-read" and read_started(r) >= gate.get("written", 1e18)]
+check("S3b: another reader's Codex card, written while nothing is in flight, is re-read within 1 s and the strip shows 33/44",
+      len(reads) == 1 and reads[0]["time"] - gate["written"] <= 1 and reads[0]["detail"].endswith(" codex=33.0/44.0"),
+      {"reads": reads, "written": gate.get("written")})
 
 held = {}
 
@@ -881,17 +885,22 @@ def drive_held(rows, fixture):
     if "written" not in held:
         if not started or not {"codex", "grok"} <= done or "claude" in done:
             return False
+        held["begun"] = time.time()
         held["written"] = external_codex(fixture, (34, 45))
         held["at"] = time.monotonic()
         return False
     if "released" not in held:
-        if time.monotonic() - held["at"] < 0.8:
+        landed = any(r["event"] == "cache-read" and r["detail"].endswith(" codex=34.0/45.0") for r in rows)
+        if not landed and time.monotonic() - held["at"] < 1.5:
             return False
         held["before_release"] = len(rows)
         held["released"] = time.monotonic()
         fixture.hold["claude"].set()
         return False
-    return any(r["event"] == "cache-observed" and r["time"] >= held["written"] for r in rows) or time.monotonic() - held["released"] > 4
+    if "claude" not in done:
+        return time.monotonic() - held["released"] > 4
+    held.setdefault("done_at", time.monotonic())
+    return time.monotonic() - held["done_at"] > 1.2  # let the Claude run's own folder events reach the gate
 
 
 def hold_claude(fixture):
@@ -903,11 +912,15 @@ def hold_claude(fixture):
 _, _, events = launch("cache-gate-inflight", [{"after": 0.01, "providers": ["claude", "codex", "grok"]}], drive_held, timeout=30, prepare=hold_claude)
 before = events[:held.get("before_release", 0)]
 claude_done = index(events, "refresh-complete", "claude")
-after_reads = [r for r in events[claude_done or len(events):] if r["event"] == "cache-read" and float(r["detail"].split("=")[1]) >= held.get("written", 1e18)]
-check("S3c: a card written during an in-flight Claude refresh waits for it, then is applied",
-      "released" in held and not any(r["event"] == "cache-read" for r in before) and claude_done is not None and after_reads != []
-      and any(r["event"] == "cache-observed" and r["time"] >= held["written"] for r in events[claude_done:]),
+# The re-read may begin while the other reader is still finishing its run, so it counts from the run's start.
+early = [r for r in before if r["event"] == "cache-read" and r["detail"].endswith(" codex=34.0/45.0") and read_started(r) >= held.get("begun", 1e18)]
+check("S3c: another reader's card written during a held Claude refresh is applied at once, without waiting for it",
+      "released" in held and claude_done is not None and early != [] and early[0]["time"] - held["written"] <= 1,
       [(r["event"], r["provider"], r["detail"]) for r in events])
+after_claude = events[claude_done + 1:] if claude_done is not None else []
+check("S3c: the held Claude refresh's own writes are gated after it completes (no re-read launched, a skip logged)",
+      claude_done is not None and not any(r["event"] == "cache-launch" for r in after_claude) and any(r["event"] == "cache-skip" for r in after_claude),
+      [(r["event"], r["provider"], r["detail"]) for r in after_claude])
 
 
 _, state, _ = launch("app-log-rotation", [{"after": 0.01, "providers": []}] + [{"after": 0.5 + i / 10, "health": True} for i in range(6)],
