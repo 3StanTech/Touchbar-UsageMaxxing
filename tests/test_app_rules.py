@@ -616,6 +616,12 @@ check("Claude tile tap refreshes all three providers and settles once",
       ok and {r["provider"] for r in claude_tap if r["event"] == "refresh-start" and r["detail"] == "manual"} == {"claude", "codex", "grok"}
       and sum(r["event"] == "tap-feedback" for r in claude_tap) == 1 and sum(r["event"] == "tap" for r in events) == 1,
       [(r["event"], r["provider"], r["detail"]) for r in claude_tap])
+rings = [r for r in claude_tap if r["event"] == "ring"]
+check("a Claude tap rings Claude, Codex, Grok as one sweep, 60 ms apart, once all three settle",
+      ok and [r["provider"] for r in rings] == ["claude", "codex", "grok"]
+      and all(0.04 <= b["uptime"] - a["uptime"] <= 0.12 for a, b in zip(rings, rings[1:]))
+      and rings[0]["uptime"] >= max(r["uptime"] for r in claude_tap if r["event"] == "tap-feedback") - 0.01,
+      [(r["provider"], round(r["uptime"] - rings[0]["uptime"], 3)) for r in rings] if rings else claude_tap)
 codex_page = events[codex_open:codex_close] if ok else []
 check("Codex tile tap opens its page and refreshes only Codex",
       ok and events[codex_open]["detail"] == "tap"

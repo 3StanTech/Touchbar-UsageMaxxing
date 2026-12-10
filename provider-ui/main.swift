@@ -1490,7 +1490,13 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     private struct TapRefresh {
         var requirements: [String: TapRequirement]
         var failures: [String] = []
+        /// A tap on several providers holds their rings (stale or not) for one sweep.
+        var held: [String: Bool]? = nil
     }
+    /// A multi-provider tap's rings play as one left-to-right sweep once every reading has
+    /// settled, or at this cap; a reading that lands after the cap rings on its own.
+    private static let ringSweepCap: TimeInterval = 1.5
+    private static let ringSweepStep: TimeInterval = 0.06
     private struct TapRequirement {
         var earliest: Date
         var previousFive: Date
@@ -1857,7 +1863,14 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
                                              previousWeek: row?.week.fetchedAt ?? .distantPast,
                                              lastCompleted: row?.lastAttemptAt))
         })
-        taps[sequence] = TapRefresh(requirements: requirements)
+        taps[sequence] = TapRefresh(requirements: requirements, held: providers.count > 1 ? [:] : nil)
+        if providers.count > 1 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.ringSweepCap) { [weak self] in
+                guard let self, let held = self.taps[sequence]?.held else { return }
+                self.taps[sequence]?.held = nil
+                self.sweepRings(held)
+            }
+        }
         for (provider, _) in providers where !inFlight.contains(provider) {
             refreshProvider(provider, reason: "manual")
         }
@@ -1872,10 +1885,27 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     private func settleTap(_ sequence: Int, _ provider: String, stale: String?) {
         guard var tap = taps[sequence], tap.requirements.removeValue(forKey: provider) != nil else { return }
         if let stale { tap.failures.append("\(provider)=\(stale)") }
-        usageView?.ring(provider, stale: stale != nil)
+        if tap.held != nil { tap.held?[provider] = stale != nil } else { ring(provider, stale: stale != nil) }
         if !tap.requirements.isEmpty { taps[sequence] = tap; return }
         taps.removeValue(forKey: sequence)
+        if let held = tap.held { sweepRings(held) }
         event("tap-feedback", detail: tap.failures.isEmpty ? "fresh" : "stale " + tap.failures.sorted().joined(separator: " "))
+    }
+
+    /// Plays held rings Claude, Codex, Grok, 60 ms apart, so every tap looks the same.
+    private func sweepRings(_ held: [String: Bool]) {
+        for (step, key) in tileKeys.filter({ held[$0] != nil }).enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(step) * Self.ringSweepStep) { [weak self] in
+                self?.ring(key, stale: held[key]!)
+            }
+        }
+    }
+
+    private func ring(_ key: String, stale: Bool) {
+        usageView?.ring(key, stale: stale)
+        #if PROVIDER_TEST
+        event("ring", provider: key, detail: stale ? "stale" : "fresh")
+        #endif
     }
 
     private func resolveTaps(_ provider: String, row: Provider?, fromCache: Bool = false) {
