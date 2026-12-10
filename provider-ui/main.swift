@@ -877,7 +877,6 @@ private final class UsageStripView: NSView {
     private var transition: (key: String, start: TimeInterval, opening: Bool)?
     /// A tap that landed while a page was still collapsing over the tiles; it runs once they are back.
     private var queuedTap: (key: String, source: String)?
-    private var pageOpenedAt: TimeInterval = 0
     private var pageTimer: Timer?
     private var pageInstance = 0
     private var drains: [String: (start: TimeInterval, from: Double, to: Double)] = [:]
@@ -975,7 +974,6 @@ private final class UsageStripView: NSView {
         pageTimer?.invalidate()
         page = key
         let now = uptime
-        pageOpenedAt = now
         var start = now
         if let t = transition, !t.opening, t.key == key {
             // Reopened while closing: grow again from the size it has now.
@@ -1027,14 +1025,13 @@ private final class UsageStripView: NSView {
         onTap?(tap.key, tap.source)
     }
 
-    /// 60 Hz only while something tweens; an open page's countdown at 30 Hz (once a second, stepped,
-    /// with Reduce Motion); a static ring until it ends; nothing while idle or off screen.
+    /// 60 Hz only while something tweens; a static ring until it ends; nothing while idle, while a
+    /// page simply stays open, or off screen.
     private func frameDelay(at now: TimeInterval) -> TimeInterval? {
         guard !suspended else { return nil }
         if transition != nil || !drains.isEmpty || pressStart != nil || (!rings.isEmpty && !reduceMotion) { return 1.0 / 60 }
         var delays: [TimeInterval] = []
         if let end = rings.values.map({ $0.start + Self.reducedRingSeconds }).min() { delays.append(max(0.01, end - now)) }
-        if page != nil { delays.append(reduceMotion ? 1 : 1.0 / 30) }
         return delays.min()
     }
 
@@ -1318,8 +1315,7 @@ private final class UsageStripView: NSView {
         let left = content.minX
         NSColor.white.withAlphaComponent(0.09).setFill()
         NSBezierPath(roundedRect: NSRect(x: left, y: content.minY + 1, width: content.width, height: stripHeight - 2), xRadius: 6, yRadius: 6).fill()
-        // ‹ to go back, a divider, and the auto-return hairline shrinking along the top edge
-        // (in whole steps of a second with Reduce Motion).
+        // ‹ to go back and a divider. The page returns after 6 s with no countdown shown.
         let chevron = NSBezierPath()
         chevron.move(to: NSPoint(x: left + 14, y: mid + 5.5))
         chevron.line(to: NSPoint(x: left + 9, y: mid))
@@ -1331,10 +1327,6 @@ private final class UsageStripView: NSView {
         chevron.stroke()
         NSColor.white.withAlphaComponent(0.14).setFill()
         NSRect(x: left + 24, y: content.minY + 7, width: 1, height: 16).fill()
-        var remaining = max(0, 1 - (uptime - pageOpenedAt) / Self.pageTimeout)
-        if reduceMotion { remaining = (remaining * Self.pageTimeout).rounded(.up) / Self.pageTimeout }
-        NSColor.white.withAlphaComponent(0.35).setFill()
-        NSRect(x: left + 6, y: content.maxY - 2, width: (content.width - 12) * CGFloat(remaining), height: 1).fill()
         markColor(model.name).setFill()
         NSBezierPath(roundedRect: NSRect(x: left + 32, y: mid - 4, width: 8, height: 8), xRadius: 2, yRadius: 2).fill()
         drawText(model.name, at: NSPoint(x: left + pageContentStart, y: baseline(fonts.name, mid: mid)), font: fonts.name, color: .white)
