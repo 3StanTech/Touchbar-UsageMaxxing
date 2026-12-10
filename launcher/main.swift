@@ -251,9 +251,22 @@ enum LifecycleRules {
         let work = ProcessInfo.processInfo.environment["USAGE_TEST_ROOT"] ?? ""
         guard work.hasPrefix("/") else { fatalError("USAGE_TEST_ROOT must be an absolute path") }
         let root = URL(fileURLWithPath: work).resolvingSymlinksInPath().standardizedFileURL.path
-        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
-        guard path.hasPrefix("/"), url.path.hasPrefix(root + "/") else { fatalError("Verification paths must be inside execution artifacts") }
+        guard path.hasPrefix("/") else { fatalError("Verification paths must be inside execution artifacts") }
+        let url = resolved(URL(fileURLWithPath: path).standardizedFileURL)
+        guard url.path.hasPrefix(root + "/") else { fatalError("Verification paths must be inside execution artifacts") }
         return url
+    }
+
+    // Foundation leaves a path untouched when its last part does not exist yet, even if a folder
+    // above it is a symlink; so resolve the deepest part that exists (following dangling links)
+    // and add the missing parts back.
+    private static func resolved(_ url: URL, links: Int = 0) -> URL {
+        let manager = FileManager.default
+        if url.path == "/" || manager.fileExists(atPath: url.path) { return url.resolvingSymlinksInPath() }
+        if links < 32, let target = try? manager.destinationOfSymbolicLink(atPath: url.path) {
+            return resolved(URL(fileURLWithPath: target, relativeTo: url.deletingLastPathComponent()).standardizedFileURL, links: links + 1)
+        }
+        return resolved(url.deletingLastPathComponent(), links: links).appendingPathComponent(url.lastPathComponent)
     }
 
     static func run(input: URL, output: URL) throws {
@@ -267,8 +280,8 @@ enum LifecycleRules {
             case "scan-cache": results.append(["name": name, "scans": scanCache(scenario["scans"] as! [[[String: Any]]])])
             case "adopt": results.append(["name": name, "cases": adopt(scenario["cases"] as! [[String: Any]])])
             case "native-names":
-                results.append(["name": name, "names": nativeNames(pid: pid_t(scenario["pid"] as! Int), rounds: scenario["rounds"] as! Int,
-                                                                   interval: scenario["interval"] as! Double)])
+                results.append(["name": name, "names": nativeNames(pid: pid_t(scenario["pid"] as! Int), expect: scenario["expect"] as! Int,
+                                                                   ack: guarded(scenario["ack"] as! String))])
             case "log":
                 // Every path the log rows touch must resolve inside the test root, including a
                 // log file or folder that is itself a symlink, before anything is created.
@@ -357,15 +370,19 @@ enum LifecycleRules {
     }
 
     // The scanner's real per-process path (bsdinfo, exec version, cached argv read) against a live
-    // pid, sampled `rounds` times; consecutive repeats are folded, so an exec shows as a new name.
-    static func nativeNames(pid: pid_t, rounds: Int, interval: Double) -> [String] {
+    // pid. Consecutive repeats are folded, so an exec shows as a new name; each new name is
+    // acknowledged as file `<ack>/<count>`, which the test's child waits for before it execs again.
+    // Stops at `expect` names or after 10 s.
+    static func nativeNames(pid: pid_t, expect: Int, ack: URL) -> [String] {
         let scanner = ProcessScanner()
         var seen = [String]()
-        for _ in 0..<rounds {
+        let deadline = Date().addingTimeInterval(10)
+        while seen.count < expect, Date() < deadline {
             if let info = ProcessIdentity.bsdInfo(pid), let name = scanner.cachedLaunchName(pid: pid, info: info), seen.last != name {
                 seen.append(name)
+                FileManager.default.createFile(atPath: ack.appendingPathComponent("\(seen.count)").path, contents: nil)
             }
-            Thread.sleep(forTimeInterval: interval)
+            Thread.sleep(forTimeInterval: 0.02)
         }
         return seen
     }

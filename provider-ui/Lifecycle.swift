@@ -414,11 +414,18 @@ enum LifecycleFiles {
         line.append(0x0A)
         let path = LifecyclePaths.launcherLog.path
         var info = stat()
+        if lstat(path, &info) == 0, info.st_size > 0, !endsWithNewline(path) {
+            // A tail left by a failed cut or a killed launcher (or one that cannot be read back)
+            // is closed with a newline first, so the next row starts on its own line.
+            line.insert(0x0A, at: 0)
+        }
         // A log that cannot rotate stops growing: the row is dropped rather than the cap broken.
-        if stat(path, &info) == 0, Int(info.st_size) + line.count > launcherLogLimit,
-           rename(path, path + ".1") != 0 { return }
+        if info.st_size > 0, Int(info.st_size) + line.count > launcherLogLimit {
+            guard rename(path, path + ".1") == 0 else { return }
+            if line.first == 0x0A { line.removeFirst() }
+        }
         // O_NOFOLLOW: a symlink planted at the log path is never written through.
-        let flags = O_RDWR | O_APPEND | O_CREAT | O_NOFOLLOW   // read: the last byte check below
+        let flags = O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW
         var fd = open(path, flags, S_IRUSR | S_IWUSR)
         if fd < 0, errno == ENOENT, (try? ensureDirectories()) != nil {
             fd = open(path, flags, S_IRUSR | S_IWUSR)
@@ -426,12 +433,9 @@ enum LifecycleFiles {
         guard fd >= 0 else { return }
         defer { _ = close(fd) }
         // Only the launcher writes this log (it holds the launcher lock), so a row that fails
-        // part-way is cut back to the last complete line. A tail left by a failed cut or a
-        // killed launcher is closed with a newline first, so the next row starts on its own line.
+        // part-way is cut back to the last complete line.
         var opened = stat()
         guard fstat(fd, &opened) == 0 else { return }
-        var last: UInt8 = 0x0A
-        if opened.st_size > 0, pread(fd, &last, 1, opened.st_size - 1) == 1, last != 0x0A { line.insert(0x0A, at: 0) }
         let complete = line.withUnsafeBytes { raw -> Bool in
             guard let base = raw.baseAddress else { return false }
             var offset = 0
@@ -443,6 +447,15 @@ enum LifecycleFiles {
             return true
         }
         if !complete { _ = ftruncate(fd, opened.st_size) }
+    }
+
+    private static func endsWithNewline(_ path: String) -> Bool {
+        let fd = open(path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return false }
+        defer { _ = close(fd) }
+        var info = stat()
+        var last: UInt8 = 0
+        return fstat(fd, &info) == 0 && info.st_size > 0 && pread(fd, &last, 1, info.st_size - 1) == 1 && last == 0x0A
     }
 }
 

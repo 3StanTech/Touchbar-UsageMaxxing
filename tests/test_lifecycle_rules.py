@@ -84,14 +84,16 @@ scenarios.append({'name': 'argv cache without version', 'kind': 'scan-cache', 's
 # The real scanner path against a live process that execs the same interpreter twice under new
 # argv[0] names (pid, start time and executable name all stay the same), as `claude` does when it
 # runs its own `ugrep`. zsh, because it execs directly (python's framework stub re-execs itself).
-# Execs at about 0.8 s and 1.6 s; sampled every 0.1 s for 2.6 s.
+# The child execs only after the sampler has acknowledged its current name, so no timing is assumed.
+ACK = OUT / 'exec-ack'; ACK.mkdir(parents=True, exist_ok=True)
 EXEC_CHILD = OUT / 'exec-child.zsh'
 EXEC_CHILD.write_text(
-    'stage=$1\n'
-    'if (( stage < 2 )); then sleep 0.8; names=(claude probe-done); exec -a ${names[stage+1]} /bin/zsh -f $0 $((stage + 1)); fi\n'
-    'sleep 3\n')
-child = subprocess.Popen(['probe-wrapper', '-f', str(EXEC_CHILD), '0'], executable='/bin/zsh')
-scenarios.append({'name': 'native exec', 'kind': 'native-names', 'pid': child.pid, 'rounds': 26, 'interval': 0.1})
+    'stage=$1 ack=$2\n'
+    'for i in {1..500}; do [[ -e $ack/$((stage + 1)) ]] && break; sleep 0.02; done\n'
+    'if (( stage < 2 )); then names=(claude probe-done); exec -a ${names[stage+1]} /bin/zsh -f $0 $((stage + 1)) $ack; fi\n'
+    'sleep 5\n')
+child = subprocess.Popen(['probe-wrapper', '-f', str(EXEC_CHILD), '0', str(ACK)], executable='/bin/zsh')
+scenarios.append({'name': 'native exec', 'kind': 'native-names', 'pid': child.pid, 'expect': 3, 'ack': str(ACK)})
 
 r, out = run(scenarios, 'rules')
 child.kill(); child.wait()
@@ -163,15 +165,15 @@ logs = sorted(log_dir.glob('launcher.jsonl*'))
 lines = {f.name: f.read_text().splitlines() for f in logs}
 valid = all(json.loads(line)['event'] == 'test-row' for rows in lines.values() for line in rows)
 generations = [json.loads(line)['generation'] for name in ('launcher.jsonl.1', 'launcher.jsonl') for line in lines.get(name, [])]
-longest = max((len(line) + 1 for rows in lines.values() for line in rows), default=0)
 rotated = log_dir / 'launcher.jsonl.1'
+first_active = len(lines.get('launcher.jsonl', [''])[0].encode()) + 1   # the row that did not fit
 check('launcher log rotates at its size limit, keeps one older file, every line valid JSON, newest rows kept in order',
       r.returncode == 0 and [f.name for f in logs] == ['launcher.jsonl', 'launcher.jsonl.1'] and valid
       and all(lines[f.name] and f.stat().st_size <= CAP for f in logs)
       and generations == list(range(60 - len(generations), 60)),
       r.stderr or {k: len(v) for k, v in lines.items()})
 check('the older file was full when it rotated (one more row would have passed the limit)',
-      rotated.exists() and rotated.stat().st_size + longest > CAP, rotated.exists() and (rotated.stat().st_size, longest))
+      rotated.exists() and rotated.stat().st_size + first_active > CAP, rotated.exists() and (rotated.stat().st_size, first_active))
 
 # A row cut short earlier (a killed launcher, or a cut that failed) is closed before the next row.
 TORN = '{"event":"torn'
@@ -187,6 +189,30 @@ target.write_text('')
 r, log_dir = log_run('log-link', 1, lambda d: (d / 'launcher.jsonl').symlink_to(target))
 check('a symlinked launcher log is not written through',
       r.returncode == 0 and target.read_text() == '' and (log_dir / 'launcher.jsonl').is_symlink(), r.stderr or target.read_text())
+
+# A torn tail that leaves exactly one row of room still respects the cap: the closing newline
+# counts, so the log rotates instead of going one byte over.
+r, probe_logs = log_run('log-probe', 1)
+row_len = len((probe_logs / 'launcher.jsonl').read_bytes())
+fill = '{"event":"torn' + 'x' * (CAP - row_len - len('{"event":"torn'))   # torn tail + one row == CAP exactly
+r, log_dir = log_run('log-exact', 1, lambda d: (d / 'launcher.jsonl').write_text(fill))
+# (The row's time can format a byte shorter than the probe's, so the check is on the limit and on
+# keeping both lines, not on which file each landed in.)
+kept = [line for f in sorted(log_dir.glob('launcher.jsonl*'), reverse=True) for line in f.read_text().splitlines()]
+check('a torn tail with one row of room: the closing newline counts toward the limit and both lines are kept',
+      r.returncode == 0 and all(f.stat().st_size <= CAP for f in log_dir.glob('launcher.jsonl*'))
+      and kept[0] == fill and len(kept) == 2 and json.loads(kept[1])['event'] == 'test-row',
+      r.stderr or [(f.name, f.stat().st_size) for f in log_dir.glob('launcher.jsonl*')])
+
+# A state root outside the test root is refused before anything is created there, including one
+# reached through an in-root folder symlink whose target is outside and whose child does not exist.
+import shutil, tempfile
+outside_dir = Path(tempfile.mkdtemp(prefix='usage-touchbar-guard-'))
+(OUT / 'outside-link').symlink_to(outside_dir)
+r, _ = run([{'name': 'log', 'kind': 'log', 'count': 1}], 'log-outside-link', {**LOG_ENV, 'USAGETOUCHBAR_STATE_ROOT': str(OUT / 'outside-link' / 'state')})
+check('a log state root behind an in-root symlink to outside is refused and left uncreated',
+      r.returncode != 0 and not any(outside_dir.iterdir()), (r.returncode, list(outside_dir.iterdir())))
+shutil.rmtree(outside_dir)
 
 # A state root outside the test root is refused before anything is created there.
 outside = Path('/private/tmp') / f'usage-touchbar-guard-{os.getpid()}'
