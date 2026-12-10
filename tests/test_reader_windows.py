@@ -393,6 +393,146 @@ def claude_account_continuity():
         f.close()
 
 
+def claude_switch_before_merge():
+    """A sign-in switch after the post-request account check, before the merge takes
+    the cache lock, merges nothing for the account that left; an unchanged account
+    whose files were rewritten still merges."""
+    f = Fixture(SCRIPT, OUT, 'claude-switch-before-merge')
+    path = f.cache / 'statusline-claude-weekly.json'
+    try:
+        claude_cli_only(f)
+        f.enable_desktop()
+        active = f.cfg['claude_credentials'][0]
+        alternate = {
+            'accessToken': 'synthetic-alternate',
+            'accountUuid': '12345678-0000-4000-8000-000000000098',
+            'organizationUuid': '12345678-0000-4000-8000-000000000099',
+        }
+        for late, merges in (([alternate], False), ([active], True)):
+            f.reset()
+            f.cfg.update(claude_desktop_account=active['accountUuid'], claude_credentials=[active])
+            f.config.write_text(json.dumps(f.cfg))
+            f.command('claude')
+            f.advance('claude', age=63)
+            before = json.loads(path.read_text())
+            reader = runpy.run_path(str(SCRIPT))
+            namespace = reader['fetch_claude_weekly'].__globals__
+            # The same test-mode globals the CLI sets, so the request goes to the fixture.
+            namespace.update(TEST_CONFIG=json.loads(f.config.read_text()), TEST_CONFIG_PATH=f.config,
+                             CLAUDE_USAGE_URL=f.cfg['claude_url'], CLAUDE_ACTIVE_ACCOUNT=before['active_account'])
+            observe = namespace['observe_desktop']
+
+            def observe_then_switch(target, stamp=None, late=late):
+                observe(target, stamp)
+                f.cfg.update(claude_credentials=late, claude_desktop_account=late[0]['accountUuid'])
+                f.config.write_text(json.dumps(f.cfg))
+
+            namespace['observe_desktop'] = observe_then_switch
+            f.sequence['claude'] = [{'rows': (96, 99)}]
+            merged = namespace['fetch_claude_weekly']()
+            after = json.loads(path.read_text())
+            assert f.count['claude'] == 2, (f.count, namespace['ATTEMPT'])
+            if merges:
+                assert merged and after['five_hour_percent'] == 96 and after.get('error') is None, after
+            else:
+                assert merged is None and after['error'] == 'account_mismatch', after
+                for key in ('five_hour_percent', 'percent', 'five_hour_fetched_at', 'active_account'):
+                    assert after.get(key) == before.get(key), (key, before.get(key), after.get(key))
+        passed('S1: a sign-in switch just before the merge keeps the departed account\'s response out')
+    finally:
+        f.close()
+
+
+def claude_desktop_stamp_and_deferral():
+    """Cache-only reads observe Desktop only after its files change, keep the account
+    binding when they skip, and a fresh account-matched Desktop sample with a known
+    reset delays the next automatic Claude poll."""
+    f = Fixture(SCRIPT, OUT, 'desktop-stamp-fixture')
+    reads_file = f.root / 'os-reads.json'
+    stamp_file = f.cache / 'statusline-claude-desktop-stamp.json'
+    try:
+        f.reset()
+        f.enable_desktop()
+        f.cfg['os_reads_file'] = str(reads_file)
+        f.config.write_text(json.dumps(f.cfg))
+
+        def read(*args, **kwargs):
+            reads_file.unlink(missing_ok=True)
+            row = f.command(*args, **kwargs)['week']
+            return row, json.loads(reads_file.read_text())['desktop_observe']
+
+        baseline = f.command('claude')['week']
+        account = baseline['five_hour']['warning_account']
+        assert account and stamp_file.exists()
+        row, observed = read('claude', only=True)
+        assert observed == 0 and row['five_hour']['warning_account'] == account
+        assert row['seven_day']['warning_account'] == account
+        passed('Desktop stamp: unchanged files skip observation and keep the warning account')
+
+        before = json.loads(stamp_file.read_text())
+        f.desktop_samples([f.desktop_sample(fh=71, sd=52)])
+        row, observed = read('claude', only=True)
+        after = json.loads(stamp_file.read_text())
+        assert observed == 1 and row['five_hour']['pct'] == 71 and row['five_hour']['warning_account'] == account
+        assert after['stamp']['history'] != before['stamp']['history'] and after['active_account'] == account
+        row, observed = read('claude', only=True)
+        assert observed == 0 and row['five_hour']['pct'] == 71
+        passed('Desktop stamp: a history change is observed once and the stamp moves with it')
+
+        f.cfg.pop('claude_desktop_account')
+        f.config.write_text(json.dumps(f.cfg))
+        row, observed = read('claude', only=True)
+        # Without Desktop's account the Desktop readings lose their association.
+        assert observed == 1 and row['five_hour']['pct'] is None and row['five_hour']['warning_account'] is None
+        assert row['seven_day']['pct'] is None
+        passed('Desktop stamp: an identity change re-observes and drops the Desktop association')
+
+        # An observation whose inputs changed before it took the cache lock writes nothing.
+        f.desktop_samples([f.desktop_sample(fh=81, sd=53)])
+        reader = runpy.run_path(str(SCRIPT))
+        namespace = reader['observe_claude_desktop'].__globals__
+        namespace.update(TEST_CONFIG=json.loads(f.config.read_text()), TEST_CONFIG_PATH=f.config)
+        cache_before, stamp_before = (f.cache / 'statusline-claude-weekly.json').read_bytes(), stamp_file.read_bytes()
+        stale = dict(reader['desktop_stamp'](), history=[0, 0, 0, 0])
+        assert reader['observe_claude_desktop'](f.cache / 'statusline-claude-weekly.json', stale) is False
+        assert (f.cache / 'statusline-claude-weekly.json').read_bytes() == cache_before
+        assert stamp_file.read_bytes() == stamp_before
+        passed('Desktop stamp: an observation whose files changed meanwhile writes neither readings nor stamp')
+
+        path = f.cache / 'statusline-claude-weekly.json'
+
+        def desktop_round(sample_age, *, drop_reset=False):
+            f.reset()
+            f.enable_desktop()
+            f.command('claude')
+            f.advance('claude', age=sample_age + 60)
+            if drop_reset:
+                data = json.loads(path.read_text())
+                for key in ('five_hour_end', 'period_end'):
+                    data.pop(key)
+                path.write_text(json.dumps(data))
+            sample = f.desktop_sample(stamp=time.time() - sample_age, fh=30, sd=40)
+            f.desktop_samples([sample])
+            return f.command('claude')['week'], sample['t'] / 1000
+
+        row, sample_at = desktop_round(1)
+        assert not row['request']['attempted'] and f.count['claude'] == 1, row['request']
+        assert row['five_hour']['freshness_basis'] == 'desktop_acquisition' and row['five_hour']['resets_at']
+        assert abs(row['request']['deferred_until'] - (sample_at + row['poll_interval_seconds'])) < 0.01, row['request']
+        assert abs(row['next_refresh_at'] - (sample_at + row['poll_interval_seconds'])) < 1
+        passed('Desktop deferral: a fresh account-matched sample with a known reset delays the poll to sample + interval')
+
+        row, _ = desktop_round(61)
+        assert row['request']['attempted'] and f.count['claude'] == 2
+        passed('Desktop deferral: a 61 s old sample does not delay the poll')
+
+        row, _ = desktop_round(1, drop_reset=True)
+        assert row['request']['attempted'] and f.count['claude'] == 2
+        passed('Desktop deferral: a sample without a known reset does not delay the poll')
+    finally:
+        f.close()
+
+
 def claude_desktop_process_layout():
     reader = runpy.run_path(str(SCRIPT))
     uid = os.getuid()
@@ -417,10 +557,20 @@ def claude_desktop_process_layout():
                        for pid, ppid, owner, path in processes)
     signatures = {11: 'com.anthropic.claudefordesktop', 13: 'com.anthropic.claude-code'}
     detect = reader['desktop_code_pids']
-    with patch.object(subprocess, 'check_output', return_value=output):
+    calls = []
+
+    def ps(args, **_):
+        calls.append(args[1])
+        return output if args[1] == '-axo' else 'claude CLAUDE_CODE_ENTRYPOINT=cli'
+
+    with patch.object(subprocess, 'check_output', side_effect=ps):
         with patch.dict(detect.__globals__, signed_claude_process=lambda pid, label: signatures.get(pid) == label):
             assert detect() == [13, 14]
+            assert detect() == [13, 14] and reader['claude_desktop_oauth']() == [] and reader['claude_desktop_oauth']() == []
+    assert calls == ['-axo', 'eww', 'eww'], calls
+    assert detect.__globals__['OS_READS']['ps'] == 1 and detect.__globals__['OS_READS']['ps_env'] == 2
     passed('Desktop Code keeps the legacy layout and requires same-user signed ancestry for the slot layout')
+    passed('OS reads: one process scan and one environment probe per Desktop Code process per run, all counted')
 
 
 if __name__ == '__main__':
@@ -430,6 +580,8 @@ if __name__ == '__main__':
     try:
         windows()
         claude_account_continuity()
+        claude_switch_before_merge()
+        claude_desktop_stamp_and_deferral()
         claude_desktop_process_layout()
     except AssertionError as exc:
         print('FAIL:', repr(exc)[:2000]); sys.exit(1)

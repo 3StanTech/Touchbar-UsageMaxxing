@@ -69,6 +69,9 @@ def contracts():
  finally:f.close()
  renewal_contracts()
  grok_contracts()
+ grok_products_contracts()
+ os_read_contracts()
+ terminal_write_contracts()
  report={'result':'pass','script_sha256':hashlib.sha256(script.read_bytes()).hexdigest(),'checks':checks,'scope':'real CLI/HTTP contracts; synthetic recovery only'};(out/'reader-contract-results.json').write_text(json.dumps(report,indent=2));print('Reader contracts passed:',len(checks),flush=True)
 def grok_contracts():
     f = Fixture(script, out, "grok-fixture")
@@ -430,6 +433,227 @@ def check_grok_legacy_cache(f, tui_args, tui_input):
             output = grok_tui(tui_args, tui_input)
             assert "0.0%" in output and "37%" not in output and f.subscriptions == 1
         passed(f"{first}-first incomplete Grok response retains legacy until an explicit zero")
+
+
+BOT_AND_BUILD = [{"product": "GrokBot", "usagePercent": 1.0}, {"product": "GrokBuild", "usagePercent": 3.0}]
+
+
+def grok_products_contracts():
+    """The Grok card's pinned `products` contract: rows as reported, Bot share, age and freshness."""
+    f = Fixture(script, out, "grok-products-fixture")
+    cache = f.cache / "statusline-weekly.json"
+    evidence = {}
+    try:
+        f.reset()
+        f.products = BOT_AND_BUILD
+        slots = f.command()
+        grok = slots["grok"]
+        products = grok["products"]
+        assert products["rows"] == [{"product": "GrokBot", "percent": 1.0}, {"product": "GrokBuild", "percent": 3.0}], products
+        assert products["bot_percent"] == 1.0 and products["is_fresh"] is True
+        assert products["fetched_at"] == grok["seven_day"]["fetched_at"] and products["fetched_at"] is not None
+        assert "products" not in slots["week"] and "products" not in slots["codex"]
+        evidence["fresh_with_bot"] = products
+        passed("Grok products: fresh rows in response order with the GrokBot share; Claude and Codex cards unchanged")
+
+        for label, served, rows in (("empty list", [], []),
+                                    ("no GrokBot row", [{"product": "GrokBuild", "usagePercent": 3}],
+                                     [{"product": "GrokBuild", "percent": 3.0}])):
+            f.reset()
+            f.products = served
+            products = f.command("grok")["grok"]["products"]
+            assert products["rows"] == rows and products["bot_percent"] == 0.0 and products["is_fresh"], (label, products)
+            evidence["fresh_" + label.replace(" ", "_")] = products
+            passed(f"Grok products: {label} is a fresh 0% Bot share")
+
+        f.reset()
+        grok = f.command("grok")["grok"]
+        assert grok["seven_day"]["is_fresh"] and grok["products"] is None
+        passed("Grok products: a reading without productUsage gives null")
+
+        f.reset()
+        f.products = ["GrokBot", {"usagePercent": 5}, {"product": "", "usagePercent": 5},
+                      {"product": 7, "usagePercent": 5}, {"product": "GrokBuild", "usagePercent": 140},
+                      {"product": "GrokBuild", "usagePercent": True}, {"product": "GrokBuild"},
+                      {"product": "GrokBot", "usagePercent": 4}]
+        products = f.command("grok")["grok"]["products"]
+        assert products["rows"] == [{"product": "GrokBot", "percent": 4.0}] and products["bot_percent"] == 4.0, products
+        passed("Grok products: malformed rows (non-object, missing or empty name, 140%, boolean, no percent) are dropped")
+
+        f.reset()
+        f.products = BOT_AND_BUILD
+        fresh = f.command("grok")["grok"]["products"]
+        f.advance("grok", age=120)
+        stale_card = f.command("grok", only=True)["grok"]
+        stale = stale_card["products"]
+        assert stale["rows"] == fresh["rows"] and stale["bot_percent"] == 1.0 and stale["is_fresh"] is False
+        assert stale["is_fresh"] == stale_card["seven_day"]["is_fresh"]
+        assert stale["fetched_at"] == stale_card["seven_day"]["fetched_at"] and time.time() - stale["fetched_at"] >= 120
+        evidence["stale"] = stale
+        passed("Grok products: a stale reading keeps its rows with is_fresh false and its own age")
+
+        f.sequence["grok"] = [{"rows": (None, None), "products": [{"product": "GrokBot", "usagePercent": 9}]}]
+        partial_card = f.command("grok")["grok"]
+        partial = partial_card["products"]
+        assert partial_card["diagnostics"]["current_failure"] == "partial_response"
+        assert partial["rows"] == stale["rows"] and partial["fetched_at"] == stale["fetched_at"] and not partial["is_fresh"]
+        passed("Grok products: a partial same-week response keeps the previous rows and their age")
+
+        f.advance("grok")
+        f.sequence["grok"] = [{"status": 403}]
+        denied = f.command("grok")["grok"]
+        assert denied["error"] == "access_denied" and denied["products"] is None
+        passed("Grok products: an error that empties the slot gives null")
+
+        f.reset()
+        f.products = BOT_AND_BUILD
+        f.command("grok")
+        ended = json.loads(cache.read_text())
+        cache.write_text(json.dumps({**ended, "period_end": iso(time.time() - 60)}))
+        assert f.command("grok", only=True)["grok"]["products"] is None
+        legacy = dict(ended)
+        legacy.pop("product_usage")
+        cache.write_text(json.dumps(legacy))
+        old = f.command("grok", only=True)["grok"]
+        assert old["seven_day"]["pct"] == 1 and old["products"] is None
+        passed("Grok products: an ended week and an older cache without product rows give null")
+
+        f.reset()
+        auth = f.grok_auth_file()
+        auth.write_text(json.dumps({"sign-in": {"key": "synthetic-products", "expires_at": iso(time.time() + 3600)}}))
+        f.products = BOT_AND_BUILD
+        signed_in = f.command("grok")["grok"]["products"]
+        assert signed_in["is_fresh"]
+        auth.write_text(json.dumps({"sign-in": {"key": "synthetic-products", "expires_at": iso(time.time() - 60)}}))
+        expired = f.command("grok")["grok"]
+        assert expired["error"] == "sign_in_required" and expired["products"]["rows"] == signed_in["rows"]
+        assert expired["products"]["is_fresh"] is False and expired["products"]["fetched_at"] == signed_in["fetched_at"]
+        auth.write_text(json.dumps({"sign-in": {"key": "synthetic-other", "expires_at": iso(time.time() + 3600)}}))
+        assert f.command("grok", only=True)["grok"]["products"] is None
+        evidence["expired_sign_in"] = expired["products"]
+        passed("Grok products: an expired sign-in keeps its same-week rows (not fresh); another sign-in gives null")
+    finally:
+        f.close()
+        (out / "grok-products.json").write_text(json.dumps(evidence, indent=2) + "\n")
+
+
+def os_read_contracts():
+    """Each run reads the Keychain at most once; cache-only reads with unchanged Desktop
+    files make no Desktop observation and no Keychain read (test mode counts store reads)."""
+    f = Fixture(script, out, "os-reads-fixture")
+    reads_file = f.root / "os-reads.json"
+    try:
+        f.reset()
+        f.enable_desktop()
+        store, home = f.enable_store(int(time.time() * 1000) + 3600_000)
+        blob = json.loads(store.read_text())
+        blob["claudeAiOauth"].update(accessToken="valid-access", accountUuid=f.desktop_account,
+                                     organizationUuid=f.desktop_org)
+        store.write_text(json.dumps(blob))
+        f.cfg.update(os_reads_file=str(reads_file),
+                     claude_credentials=[{"accessToken": "synthetic-primary", "accountUuid": f.desktop_account,
+                                          "organizationUuid": f.desktop_org}])
+        f.config.write_text(json.dumps(f.cfg))
+
+        def reads(*args, **kwargs):
+            reads_file.unlink(missing_ok=True)
+            row = f.command(*args, **kwargs)["week"]
+            return row, json.loads(reads_file.read_text())
+
+        fetched, counts = reads("claude")
+        assert fetched["request"]["attempted"] and f.requests[-1]["auth"] == "Bearer valid-access"
+        assert counts["keychain"] == 1 and counts["ps"] == 0, counts
+        for _ in range(2):
+            cached, counts = reads("claude", only=True)
+            assert counts == {"ps": 0, "ps_env": 0, "keychain": 0, "desktop_observe": 0}, counts
+            assert cached["five_hour"]["warning_account"] == fetched["five_hour"]["warning_account"]
+        f.desktop_samples([f.desktop_sample(fh=44, sd=46)])
+        changed, counts = reads("claude", only=True)
+        assert counts["desktop_observe"] == 1 and counts["keychain"] == 0 and changed["five_hour"]["pct"] == 44, counts
+        passed("OS reads: a fetch reads the sign-in once; cache-only reads skip Desktop and the Keychain until Desktop changes")
+
+        # A changed terminal sign-in is a change too, even with Desktop's files untouched.
+        _, counts = reads("claude", only=True)
+        assert counts["desktop_observe"] == 0, counts
+        blob["claudeAiOauth"]["accessToken"] = "valid-access-next"
+        store.write_text(json.dumps(blob))
+        _, counts = reads("claude", only=True)
+        assert counts["desktop_observe"] == 1, counts
+        passed("OS reads: a sign-in store change makes the next cache-only read observe again")
+
+        reader = runpy.run_path(str(f.script))
+        namespace = reader["claude_keychain_blob"].__globals__
+        namespace["TEST_CONFIG"] = f.cfg
+        first = reader["claude_keychain_blob"]()["claudeAiOauth"]["accessToken"]
+        assert reader["claude_keychain_blob"]()["claudeAiOauth"]["accessToken"] == first
+        assert namespace["OS_READS"]["keychain"] == 1
+        switched = json.loads(store.read_text())
+        switched["claudeAiOauth"].update(accessToken="other-account-access",
+                                         accountUuid="12345678-0000-4000-8000-000000000098")
+        store.write_text(json.dumps(switched))
+        assert reader["claude_keychain_blob"]()["claudeAiOauth"]["accessToken"] == "other-account-access"
+        assert namespace["OS_READS"]["keychain"] == 2
+        store.write_text(json.dumps(blob))
+        passed("OS reads: the per-run sign-in memo re-reads when the store changes during a run")
+
+        log = f.cache / "statusline-claude-requests.jsonl"
+        f.advance("claude", age=120)
+        f.command("claude")
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        attempted = [row for row in rows if row.get("attempted")]
+        assert attempted and all(row["os_reads"]["keychain"] <= 1 and row["os_reads"]["ps"] <= 1 for row in attempted), attempted
+        passed("OS reads: attempted Claude request-log rows carry the run's probe counts")
+        outside = Path(os.environ["USAGE_TEST_ROOT"]).parent / "os-reads-outside.json"
+        f.config.write_text(json.dumps(dict(f.cfg, os_reads_file=str(outside))))
+        refused = subprocess.run(f.args("claude", "automatic"), input="{}", capture_output=True, text=True, timeout=30)
+        assert refused.returncode != 0 and "isolated" in refused.stderr and not outside.exists(), refused.stderr
+        f.config.write_text(json.dumps(f.cfg))
+        passed("OS reads: a counts file outside the test root is refused and never written")
+    finally:
+        f.close()
+
+
+def terminal_write_contracts():
+    """A terminal status line rewrites the shared Claude cache only when a value changed."""
+    f = Fixture(script, out, "terminal-write-fixture")
+    try:
+        f.reset()
+        f.command("claude")
+        path = f.cache / "statusline-claude-weekly.json"
+        reset = time.time() + 3600
+
+        def render(percent):
+            payload = {"rate_limits": {"five_hour": {"used_percentage": percent, "resets_at": reset}}}
+            row = f.command("claude", payload=payload)["week"]
+            assert not row["request"]["attempted"], row["request"]
+            return os.stat(path)
+
+        first = render(90)
+        assert json.loads(path.read_text())["five_hour_percent"] == 90
+        time.sleep(0.01)
+        second = render(90)
+        assert (second.st_ino, second.st_mtime_ns) == (first.st_ino, first.st_mtime_ns)
+        third = render(91)
+        assert (third.st_ino, third.st_mtime_ns) != (first.st_ino, first.st_mtime_ns)
+        assert json.loads(path.read_text())["five_hour_percent"] == 91
+        passed("terminal status line leaves an unchanged Claude cache untouched and writes a changed percentage")
+
+        reader = runpy.run_path(str(f.script))
+        reader["remember_claude_limits"].__globals__["TEST_CONFIG"] = f.cfg
+        desktop_only = {}
+        for window, pct, end in (("five_hour", "five_hour_percent", "five_hour_end"), ("seven_day", "percent", "period_end")):
+            desktop_only.update({pct: 33, end: iso(reset), window + "_reading_source": "claude_desktop",
+                                 window + "_freshness_basis": "desktop_acquisition"})
+        path.write_text(json.dumps(desktop_only))
+        before = os.stat(path)
+        reader["remember_claude_limits"]({"five_hour": {"used_percentage": 90, "resets_at": reset},
+                                          "seven_day": {"used_percentage": 91, "resets_at": reset}})
+        after = os.stat(path)
+        assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+        assert json.loads(path.read_text()) == desktop_only
+        passed("terminal status line never rewrites a Desktop-only Claude cache, not even its source label")
+    finally:
+        f.close()
 
 
 def renewal_contracts():

@@ -29,6 +29,8 @@ class Fixture:
   self.partial=None;self.slow=0;self.token_mode='ok';self.token_posts=[];self.sequence={'claude':[], 'codex':[], 'grok':[]}
   self.rows['grok']=(None,1);self.ends['grok']=(None,int(time.time()+5*86400))
   self.subscriptions=0;self.last_subscription_token=None
+  # products: Grok productUsage list to serve (None omits the key); a sequence entry's 'products' overrides it.
+  self.products=None
   outer=self
   class Handler(BaseHTTPRequestHandler):
    def log_message(self,*args):pass
@@ -58,8 +60,12 @@ class Fixture:
     if provider=='claude':
      body={'five_hour':{'utilization':five,'resets_at':ends[0]},'seven_day':{'utilization':week,'resets_at':ends[1]}}
      if control.get('partial',outer.partial):body.pop(control.get('partial',outer.partial),None)
+     # five_reset_null: a five-hour window with no reset (no active window).
+     if control.get('five_reset_null') and 'five_hour' in body:body['five_hour']['resets_at']=None
     elif provider=='grok':
      body={'config':{'creditUsagePercent':week,'currentPeriod':{'type':'USAGE_PERIOD_TYPE_WEEKLY','end':iso(ends[1])}}}
+     products=control.get('products',outer.products)
+     if products is not None:body['config']['productUsage']=products
     else:body={'rate_limit':{'primary_window':{'used_percent':five,'limit_window_seconds':18000,'reset_at':ends[0]},'secondary_window':{'used_percent':week,'limit_window_seconds':604800,'reset_at':ends[1]}}}
     entry.update(complete=time.time(),five=five,week=week,reset=ends[0])
     self.send_response(200);self.send_header('Content-Type','application/json');self.end_headers()
@@ -125,7 +131,7 @@ class Fixture:
   path.write_text(json.dumps(data));meta=path.with_name(path.name+'.refresh.json');d=json.loads(meta.read_text());d['next_attempt_at']=time.time()-1;d['next_manual_at']=time.time()-1;meta.write_text(json.dumps(d))
  def reset(self):
   for path in self.cache.iterdir():path.unlink()
-  self.requests.clear();self.count={'claude':0,'codex':0,'grok':0};self.partial=None;self.slow=0;self.hold={};self.subscriptions=0;self.last_subscription_token=None
+  self.requests.clear();self.count={'claude':0,'codex':0,'grok':0};self.partial=None;self.slow=0;self.hold={};self.subscriptions=0;self.last_subscription_token=None;self.products=None
  def wait_requests(self,provider,n,timeout=10):
   """Until the fixture has received n requests for provider (a handshake, not a sleep)."""
   end=time.time()+timeout
