@@ -410,6 +410,9 @@ strip_cases = {
     'claude five-hour limit': variant(week=tcard('Claude', window(100, reset=now + 71 * 60 + 30), window(84, reset=WEEK_RESET))),
     'claude weekly limit': variant(week=tcard('Claude', window(64, reset=now + 51 * 60 + 30), window(100, reset=WEEK_RESET))),
     'codex weekly stale 12 min': variant(codex=tcard('Codex', window(63, reset=now + 125 * 60 + 30), window(47, age=720, fresh=False, reset=WEEK_RESET))),
+    # Under a day the label counts hours, then minutes: each provider's own reset.
+    'weekly resets within a day': variant(week=tcard('Claude', window(51, reset=now + 51 * 60 + 30), window(30, reset=now + 20 * 3600 + 30)),
+                                          grok=tcard('Grok', week=window(18, reset=now + 45 * 60 + 30))),
     'starting up': variant(week=dict(tcard('Claude'), loading=True), codex=tcard('Codex'), grok=tcard('Grok', week=window(18, reset=now - 60))),
     'grok exact decimal': variant(grok=tcard('Grok', week=window(72.5, reset=WEEK_RESET))),
     'grok long decimal': variant(grok=tcard('Grok', week=window(72.12345678, reset=WEEK_RESET))),
@@ -487,13 +490,17 @@ t = tiles('typical')
 check('tiles: fixed widths 243.5/243.5/122 with 6-point gaps at 621 pt, full height',
       [(t[k]['x'], t[k]['y'], t[k]['width'], t[k]['height']) for k in ('claude', 'codex', 'grok')]
       == [(0, 0, 243.5, 30), (249.5, 0, 243.5, 30), (499, 0, 122, 30)] if t else False, t)
-check('tiles: typical day fits at level 0 with names, 5H segments, countdown and 7D',
+check('tiles: typical day fits at level 0 with names, 5H segments, countdown and days left to the weekly reset',
       t != {} and all(x['level'] == 0 and x['name_shown'] and x['fits'] for x in t.values())
       and [t[k]['name'] for k in ('claude', 'codex', 'grok')] == ['Claude', 'Codex', 'Grok']
-      and segments(t['claude']['left']) and text(t['claude']['left']) == '51% 51m' and text(t['claude']['right']) == '7D 30%'
-      and segments(t['codex']['left']) and text(t['codex']['left']) == '27% 1h 10m' and text(t['grok']['right']) == '7D 18%'
+      and segments(t['claude']['left']) and text(t['claude']['left']) == '51% 51m' and text(t['claude']['right']) == '4d 30%'
+      and segments(t['codex']['left']) and text(t['codex']['left']) == '27% 1h 10m' and text(t['grok']['right']) == '4d 18%'
       and t['grok']['left'] == [] and abs(t['claude']['fill'] - 0.30) < 1e-9
       and abs(t['claude']['notch'] - (1 - (WEEK_RESET - now) / (7 * 86400))) < 1e-6, t)
+t = tiles('weekly resets within a day')
+check('tiles: under a day the weekly label counts hours; on narrow Grok a wider `45m` gives way to the fit ladder',
+      t != {} and text(t['claude']['right']) == '20h 30%' and text(t['codex']['right']) == '4d 17%'
+      and t['grok']['level'] == 1 and t['grok']['right'] == ['18%'] and all(x['fits'] for x in t.values()), t)
 t = tiles('claude five-hour limit')
 check('tiles: a five-hour limit shows Limit and its countdown', t != {} and text(t['claude']['left']) == 'Limit 1h 11m' and t['claude']['fits'], t.get('claude'))
 t = tiles('claude weekly limit')
@@ -502,11 +509,11 @@ check('tiles: a weekly limit shows Limit and its reset day (fit level 1)',
       t != {} and text(t['claude']['right']) == 'Limit ' + day and t['claude']['level'] == 1 and t['claude']['fits'], t.get('claude'))
 t = tiles('codex weekly stale 12 min')
 check('tiles: a stale weekly reading dims and shows a bare amber ↻',
-      t != {} and t['codex']['stale'] and t['codex']['level'] == 0 and text(t['codex']['right']) == '7D 47% ↻'
+      t != {} and t['codex']['stale'] and t['codex']['level'] == 0 and text(t['codex']['right']) == '4d 47% ↻'
       and marker_tones(t['codex'], 'right') == ['amber'] and 'usage~' in t['codex']['right_tones'] and t['codex']['fits'], t.get('codex'))
 t = tiles('codex both stale 12 min')
 check('tiles: each stale window shows its own ↻, with no minutes, while it fits',
-      t != {} and t['codex']['level'] == 0 and text(t['codex']['left']) == '63% ↻' and text(t['codex']['right']) == '7D 47% ↻'
+      t != {} and t['codex']['level'] == 0 and text(t['codex']['left']) == '63% ↻' and text(t['codex']['right']) == '4d 47% ↻'
       and marker_tones(t['codex'], 'left') == marker_tones(t['codex'], 'right') == ['amber'] and t['codex']['fits'], t.get('codex'))
 t = tiles('starting up')
 check('tiles: Loading (dim), retry (amber) and Grok after its reset (7D —, no fill)',
