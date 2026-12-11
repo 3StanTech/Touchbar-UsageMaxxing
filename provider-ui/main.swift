@@ -615,12 +615,22 @@ private func tileLeftParts(_ provider: Provider, level: Int, now: TimeInterval) 
     return parts
 }
 
-/// Right group: `7D` and the weekly percentage (Grok keeps one decimal until level 2, then a whole
+/// Time left to the weekly reset, in one unit: whole days (`4d`), then hours (`20h`), then minutes
+/// (`45m`). Without a future reset (unknown, or Grok after its reset) the label stays `7D`.
+private func weeklyLeftLabel(_ week: Meter, now: TimeInterval) -> String {
+    guard let stamp = week.resetsAt, stamp > now else { return "7D" }
+    let seconds = Int(stamp - now)
+    if seconds >= 86400 { return "\(seconds / 86400)d" }
+    if seconds >= 3600 { return "\(seconds / 3600)h" }
+    return "\(max(1, seconds / 60))m"
+}
+
+/// Right group: the time left to the weekly reset (`4d`) and the weekly percentage (Grok keeps one decimal until level 2, then a whole
 /// percent so its name stays), or the weekly `Limit`.
 private func tileRightParts(_ provider: Provider, week: Meter, level: Int, now: TimeInterval) -> [TilePart] {
     let age = windowAgeLabel(week, interval: provider.pollInterval, now: now)
     var parts: [TilePart] = []
-    if level < 1 { parts.append(TilePart(text: "7D ", style: .label, color: faintWhite, tone: "faint", dim: age != nil)) }
+    if level < 1 { parts.append(TilePart(text: weeklyLeftLabel(week, now: now) + " ", style: .label, color: faintWhite, tone: "faint", dim: age != nil)) }
     if let pct = week.pct {
         if pct >= 100, !provider.weeklyOnly, age == nil {
             let reset = weeklyResetText(week)
@@ -639,7 +649,7 @@ private func tileRightParts(_ provider: Provider, week: Meter, level: Int, now: 
 }
 
 /// Builds one tile. The fit ladder applies, in order, until the left and right groups clear by
-/// 8 pt: (1) drop `7D` and shorten a weekly-limit reset to its day, (2) one ↻ for two stale windows,
+/// 8 pt: (1) drop the weekly time-left label and shorten a weekly-limit reset to its day, (2) one ↻ for two stale windows,
 /// and Grok's whole percent, (3) drop the five-hour segments. If that still overflows, the name gives
 /// way to its marker.
 private func tileModel(_ key: String, _ source: Provider, rect: NSRect, now: TimeInterval, fonts: StripFonts) -> TileModel {
