@@ -19,6 +19,7 @@ run() {
  print -- "== $1"
  python3 "${ROOT}/tests/$1" "${@:2}" || failed=1
 }
+run test_terminal.py
 run test_reader_contracts.py --script "$READER" --out "${USAGE_TEST_ROOT}/out/contracts"
 run test_reader_windows.py --script "$READER" --out "${USAGE_TEST_ROOT}/out/windows"
 run test_throttle.py --script "$READER" --out "${USAGE_TEST_ROOT}/out/throttle"

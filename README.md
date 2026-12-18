@@ -45,7 +45,7 @@ The reader (`statusline/statusline.sh`) asks each provider's own usage endpoint 
 - **Codex:** `~/.codex/auth.json` from the Codex CLI or app. After a direct 401, a compatible native Codex app-server can supply a bounded read using `account/rateLimits/read` if the workspace and both usage windows can be verified. That helper uses a temporary local profile with the current access grant and no refresh credential. It connects to the same ChatGPT backend as the direct reader.
 - **Grok:** its CLI sign-in in `$GROK_HOME/auth.json`, by default `~/.grok/auth.json`.
 
-The Touch Bar's requests go only to `api.anthropic.com`, `platform.claude.com` (renewal), `chatgpt.com` and `cli-chat-proxy.grok.com` (Grok weekly usage). The Grok CLI statusline also asks `grok.com/rest/subscriptions` (plan details) with the Grok sign-in. Tokens are never printed or logged. Reset times are shown in the Mac's time zone.
+The Touch Bar's requests go only to `api.anthropic.com`, `platform.claude.com` (renewal), `chatgpt.com` and `cli-chat-proxy.grok.com` (Grok weekly usage). Only the detailed Grok CLI statusline also asks `grok.com/rest/subscriptions` (plan details) with the Grok sign-in. Tokens are never printed or logged. Reset times are shown in the Mac's time zone.
 
 For diagnosing throttling, the reader keeps a small request log per provider in `~/Library/Application Support/UsageTouchBar/cache/` (`statusline-<provider>-requests.jsonl`, rotated to a `.1` file at about 2 MB, keeping one older file): the time, caller (Touch Bar or terminal), result, HTTP status, which kind of sign-in was used and the reading's age. It holds no tokens, account IDs or response bodies and never leaves the Mac.
 
@@ -65,6 +65,18 @@ Delete the file to turn renewal off again. With it on, the reader uses Claude Co
 This is an unofficial project, not affiliated with or endorsed by Anthropic or OpenAI. It reads usage from undocumented endpoints that may change or stop working without notice. The optional Claude renewal mirrors the behavior of Claude Code 2.1.299 and, when enabled, rewrites that Keychain item; if Claude Code changes how it stores or refreshes sign-ins, the renewal may fail or need updating. Use it at your own risk.
 
 ## Terminal statusline (optional)
+
+For the same 50-column footer in Claude Code, Grok and Codex, run `install.sh` first, then install the terminal formatter from this checkout:
+
+```sh
+install -m 755 statusline/terminal.py ~/.local/bin/usage-terminal
+```
+
+Use `~/.local/bin/usage-terminal` as the command in Claude Code's `statusLine` and Grok's `[ui.status_line]` (both use type `command`). For Codex CLI with custom status line support, run `codex mcp add usage-terminal -- "$HOME/.local/bin/usage-terminal" --codex`, restart Codex and select **Usage · Quiet track** under `/statusline` → **Choose a status line provider**. Codex sends the local provider a snapshot of the current thread and account. The provider formats it in memory without additional network requests.
+
+The meters show percent used and time until reset for five hours and seven days (weekly only for Grok). `ctx` is the percentage of the current conversation's context window used. A dash means unavailable, including before the first context report. The terminal formatter depends on the installed reader link. Recopy it after formatter updates. Before uninstalling the app, restore the old commands or remove them, select Codex's default status line, run `codex mcp remove usage-terminal` and remove the optional formatter.
+
+### Detailed statusline
 
 The same reader works as a statusline for Claude Code (and the Grok CLI). Claude Code’s terminal reports can supply usage values. Their acquisition time remains unknown. `install.sh` links it at `~/.local/bin/usage-touchbar-statusline`, a space-free path to the reader inside the installed app. In `~/.claude/settings.json`:
 
