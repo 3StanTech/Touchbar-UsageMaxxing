@@ -40,6 +40,11 @@ with tempfile.TemporaryDirectory() as folder:
     expected = "5h ███▍  85%   12m │ 7d █···  24% 4d13h │ ctx  36%"
     assert command({"rate_limits": limits, "context_window": {"used_percentage": 36}}) == expected
     assert json.loads((cache / "statusline-claude-weekly.json").read_text())["percent"] == 24
+    for pct, shown, color in [(69.9,69,"95;227;140"),(70,70,"255;206;96"),(79.9,79,"255;206;96"),
+                              (80,80,"255;113;110"),(99.9,99,"255;113;110"),(100,100,"255;113;110")]:
+        payload = {"rate_limits":{"seven_day":{"used_percentage":pct,"resets_at":time.time()+45150}}}
+        raw = run(json.dumps(payload))
+        assert f"38;2;{color}m {shown:3}%" in raw and "12h" in raw, repr(raw)
     partial = command({"rate_limits": {"five_hour": {"used_percentage": 0}}})
     assert "  0%" in partial and partial.endswith("7d    —    —     — │ ctx    —")
     for key in ("resets_at", "resetsAt"):

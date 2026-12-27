@@ -15,6 +15,11 @@ struct UsageWarningWindow: Codable {
     var interval: Double
     var fresh: Bool
     var account: String?
+    var activeAccount: String? = nil
+
+    static func resolvedProviders(_ windows: [Self]) -> Set<String> {
+        Set(windows.map(\.provider)).intersection(["claude", "codex"])
+    }
 
     var hasAcquisition: Bool {
         ["api_acquisition", "desktop_acquisition", "app_server_acquisition"].contains(basis)
@@ -153,7 +158,7 @@ struct UsageWarningLedger: Codable {
         for w in windows {
             guard ["claude", "codex"].contains(w.provider), ["five_hour", "seven_day"].contains(w.kind) else { continue }
             let key = w.provider + "/" + w.kind
-            if readings[key]?.account != w.account { readings.removeValue(forKey: key) }
+            if readings[key]?.account != (w.activeAccount ?? w.account) { readings.removeValue(forKey: key) }
             // The same reading keeps its age, but its gap follows the pace the reader now has.
             if let acquired = w.acquired, readings[key]?.acquired == acquired, w.interval.isFinite, w.interval > 0 {
                 readings[key]?.interval = w.interval
@@ -325,7 +330,8 @@ final class UsageNotifications: NSObject, UNUserNotificationCenterDelegate {
         }
         guard let activeSince else { return }
         let activeAge = ProcessInfo.processInfo.systemUptime - activeSince
-        for provider in ["claude", "codex"] {
+        let resolved = UsageWarningWindow.resolvedProviders(windows)
+        for provider in resolved {
             let eligible = ledger.eligible(provider, now: now, activeAge: activeAge)
             let beforeEpisode = try? encoder.encode(ledger)
             let prepared = ledger.prepare(provider, eligible: eligible)
@@ -358,7 +364,7 @@ final class UsageNotifications: NSObject, UNUserNotificationCenterDelegate {
         // One one-shot timer, independent of reader deadlines. No due-now spin when
         // permission is absent or an episode has already been sent.
         var delays = [Double]()
-        for provider in ["claude", "codex"] {
+        for provider in resolved {
             for kind in ["five_hour", "seven_day"] {
                 guard let r = ledger.readings[provider + "/" + kind], r.reset > now,
                       r.percent >= (kind == "five_hour" ? 88 : 97) else { continue }
@@ -481,7 +487,7 @@ func runMonitoringRules(input: URL, output: URL) throws {
         ledger.observe(windows, now: now)
         var scheduled = [String]()
         var eligibleKinds = [String: [String]]()
-        for provider in ["claude", "codex"] {
+        for provider in UsageWarningWindow.resolvedProviders(windows) {
             let eligible = ledger.eligible(provider, now: now, activeAge: row["active_age"] as? Double)
             eligibleKinds[provider] = eligible.keys.sorted()
             let prepared = ledger.prepare(provider, eligible: eligible)

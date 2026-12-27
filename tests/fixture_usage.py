@@ -12,6 +12,9 @@ W=Path(os.environ['USAGE_TEST_ROOT']).resolve()
 # Fixture traffic and its synthetic auth must never leave 127.0.0.1: drop inherited proxies.
 for _key in [k for k in os.environ if k.lower() in ('http_proxy','https_proxy','all_proxy')]:del os.environ[_key]
 os.environ['NO_PROXY'] = os.environ['no_proxy'] = '*'
+def reject_nonfinite(value):
+ raise ValueError(f'Invalid JSON number {value}')
+
 def guard(path):
  p=Path(path).resolve()
  if not p.is_relative_to(W) or p==W:raise ValueError('Fixture artifacts must stay under USAGE_TEST_ROOT')
@@ -121,7 +124,7 @@ class Fixture:
   if only:args.append('--cache-only')
   p=subprocess.run(args,input=json.dumps(payload or {}),capture_output=True,text=True,timeout=100)
   if p.returncode:raise AssertionError(p.stderr)
-  return json.loads(p.stdout)
+  return json.loads(p.stdout,parse_constant=reject_nonfinite)
  def args(self,provider,reason):
   return [str(self.script),'--format','slots','--provider',provider,'--refresh-reason',reason,'--test-config',str(self.config)]
  def advance(self,provider='claude',age=61):

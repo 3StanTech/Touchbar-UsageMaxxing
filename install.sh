@@ -26,10 +26,29 @@ plist_program() { [[ -f "$PLIST" ]] && plutil -extract ProgramArguments.0 raw "$
 
 # Never take over an agent of the same name that runs a different copy. Installs from before
 # the launcher ran the UI directly; both belong to this app.
-for current in "$(loaded_program)" "$(plist_program)"; do
- [[ -z "$current" || "$current" == "$EXE" || "$current" == "$LAUNCHER" ]] \
-  || { print -u2 "${LABEL} already runs ${current}; leaving it alone."; exit 1; }
-done
+legacy_reader=''
+verify_targets() {
+ local target recorded
+ if [[ -e "$APP" || -L "$APP" ]]; then
+  [[ ! -L "$APP" && -d "$APP" && -f "$EXE" && -x "$EXE" && ! -L "$EXE" &&
+     "${EXE:A}" == "$EXE" && "$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist" 2>/dev/null)" == "$LABEL" &&
+     "$(plutil -extract CFBundleExecutable raw "$APP/Contents/Info.plist" 2>/dev/null)" == UsageTouchBar ]] || return 1
+  recorded="$(plutil -extract UsageReaderPath raw "$APP/Contents/Info.plist" 2>/dev/null || true)"
+  if [[ "$recorded" == /*/statusline/statusline.sh && -z "$legacy_reader" ]]; then legacy_reader="$recorded"; fi
+ fi
+ if [[ -e "$STATUSLINE_LINK" || -L "$STATUSLINE_LINK" ]]; then
+  target="$(readlink "$STATUSLINE_LINK")" || return 1
+  [[ "$target" == "$BUNDLED_READER" || "$target" == "${ROOT}/statusline/statusline.sh" || "$target" == "$legacy_reader" ]] || return 1
+ fi
+ [[ ! -L "$PLIST" && ( ! -e "$PLIST" || -n "$(plist_program)" ) ]] || return 1
+ for target in "$(loaded_program)" "$(plist_program)"; do
+  [[ -z "$target" || "$target" == "$EXE" || "$target" == "$LAUNCHER" ]] || return 1
+ done
+}
+preflight() {
+ verify_targets || { print -u2 'Unrecognized UsageTouchBar app, agent or reader link. Check ownership before retrying.'; return 1; }
+}
+preflight
 
 # launchctl bootout returns before the job's process has exited, and bootstrapping the same
 # label in that window fails with error 5. Wait until the label is gone and the process exited.
@@ -46,28 +65,76 @@ stop_agent() {
 # The launcher opens the UI through LaunchServices, so stopping the agent leaves the UI running.
 # Stop exactly the UI this app recorded, and only while that PID still runs this app's executable.
 stop_ui() {
- local pid n=0
- [[ -f "$UI_RECORD" ]] || return 0
- pid="$(plutil -extract process.pid raw "$UI_RECORD" 2>/dev/null)" || return 0
- [[ "$pid" == <-> && "$(ps -o comm= -p "$pid" 2>/dev/null)" == "$EXE" ]] || return 0
- kill -TERM "$pid" 2>/dev/null || return 0
- while kill -0 "$pid" 2>/dev/null; do
-  (( ++n <= 100 )) || { kill -KILL "$pid" 2>/dev/null || true; break; }
-  sleep 0.1
- done
+ /usr/bin/swift - "$UI_RECORD" "$EXE" <<'SWIFT' || { print -u2 'Cannot confirm UI exit. Quit UsageTouchBar and retry.'; return 1; }
+import Foundation
+import Darwin
+
+struct Record: Decodable {
+    struct Process: Decodable {
+        let pid: Int32
+        let startSeconds, startMicroseconds: UInt64
+        let executablePath: String
+    }
+    let process: Process
+}
+let executable = CommandLine.arguments[2]
+func matches(_ pid: pid_t) -> Bool {
+    var path = [CChar](repeating: 0, count: 4096)
+    return proc_pidpath(pid, &path, UInt32(path.count)) > 0 && String(cString: path) == executable
+}
+func running() -> [pid_t] {
+    var pids = [pid_t](repeating: 0, count: 65536)
+    let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+    guard count > 0, count < pids.count else { exit(1) }
+    return pids.prefix(Int(count)).filter(matches)
+}
+let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+func stillRunning(_ record: Record.Process) -> Bool {
+    var info = proc_bsdinfo()
+    guard proc_pidinfo(record.pid, PROC_PIDTBSDINFO, 0, &info, size) == size else {
+        if kill(record.pid, 0) == -1 && errno == ESRCH { return false }
+        exit(1)
+    }
+    // A reaped, zombie or recycled PID no longer executes this instance.
+    if info.pbi_status == SZOMB || info.pbi_start_tvsec != record.startSeconds ||
+       info.pbi_start_tvusec != record.startMicroseconds { return false }
+    guard info.pbi_uid == getuid(), matches(record.pid) else { exit(1) }
+    return true
+}
+let live = running()
+guard let record = try? JSONDecoder().decode(Record.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))).process,
+      record.pid > 1, record.executablePath == executable else { exit(live.isEmpty ? 0 : 1) }
+if !stillRunning(record) { exit(live.isEmpty ? 0 : 1) }
+// Register before TERM. An exit event also confirms exit while a parent has
+// yet to reap the child and PID queries can return inconsistent results.
+let exited = DispatchSemaphore(value: 0)
+let ready = DispatchSemaphore(value: 0)
+let source = DispatchSource.makeProcessSource(identifier: record.pid, eventMask: .exit, queue: .global())
+source.setRegistrationHandler { ready.signal() }
+source.setEventHandler { exited.signal() }
+source.activate()
+guard ready.wait(timeout: .now() + .seconds(2)) == .success, live == [record.pid],
+      stillRunning(record), kill(record.pid, SIGTERM) == 0 else { exit(1) }
+let deadline = DispatchTime.now() + .seconds(10)
+guard exited.wait(timeout: deadline) == .success, running().isEmpty else { exit(1) }
+source.cancel()
+SWIFT
 }
 
 if [[ "${1:-}" == --uninstall ]]; then
- if [[ -n "$(loaded_program)" ]]; then
+ previous="$(loaded_program)"
+ if [[ -n "$previous" ]]; then
   stop_agent || { print -u2 "Could not stop ${LABEL}; nothing was removed."; exit 1; }
  fi
- stop_ui
+ if ! stop_ui || ! preflight; then
+  if [[ "$previous" == "$LAUNCHER" && "$(plist_program)" == "$previous" ]] && preflight; then
+   launchctl bootstrap "$DOMAIN" "$PLIST" || print -u2 'Could not restart the launcher.'
+  fi
+  exit 1
+ fi
  rm -f "$PLIST"
  rm -rf "$APP"
- # Also the link older installs made into the checkout.
- case "$(readlink "$STATUSLINE_LINK" 2>/dev/null || true)" in
-  "$BUNDLED_READER"|"${ROOT}/statusline/statusline.sh") rm -f "$STATUSLINE_LINK";;
- esac
+ if [[ -L "$STATUSLINE_LINK" ]]; then preflight && rm -f "$STATUSLINE_LINK" || exit 1; fi
  print 'Removed UsageTouchBar.'
  exit 0
 fi
@@ -119,10 +186,10 @@ plutil -lint -s "${STAGE}/agent.plist"
 # in RECOVERY. The old folder is never written.
 cache_step() {
  /usr/bin/python3 - "$1" "${RECOVERY}/cache-step.json" "${APP}/Contents/Info.plist" "$OLD_CACHE" "$NEW_CACHE" \
-  "$LINK_STAGE" "$STATUSLINE_LINK" "${RECOVERY}/previous-link" "$IMPORT_MARKER" "$PENDING_NOTE" "$$" <<'PY'
+  "$LINK_STAGE" "$STATUSLINE_LINK" "${RECOVERY}/previous-link" "$IMPORT_MARKER" "$PENDING_NOTE" "$$" "$BUNDLED_READER" "$legacy_reader" "$ROOT/statusline/statusline.sh" <<'PY'
 import errno, fcntl, json, os, plistlib, shutil, stat, sys, time
 
-mode, state_path, info, old, cache, staged, link, backup, marker, pending, tag = sys.argv[1:]
+mode, state_path, info, old, cache, staged, link, backup, marker, pending, tag, bundled, legacy, checkout = sys.argv[1:]
 # Errors that mean "not a regular file" when opening without following links or blocking.
 NOT_REGULAR = (errno.ELOOP, errno.ENXIO, errno.EOPNOTSUPP)
 state = {"link_published": False, "cache_created": False, "imported": [], "marker_written": False, "pending_removed": None}
@@ -243,11 +310,8 @@ def import_files(folder):
 
 
 def publish_link():
-    try:
-        if stat.S_ISDIR(os.lstat(link).st_mode):
-            sys.exit(link + " is a folder; move it away and install again.")
-    except FileNotFoundError:
-        pass
+    if os.path.lexists(link) and (not os.path.islink(link) or os.readlink(link) not in (bundled, legacy, checkout)):
+        sys.exit("Reader destination changed during installation.")
     os.replace(staged, link)
     state["link_published"] = True
     save()
@@ -309,6 +373,8 @@ elif mode == "undo":
     def restore_link():
         if not state["link_published"]:
             return
+        if os.path.lexists(link) and (not os.path.islink(link) or os.readlink(link) != bundled):
+            raise OSError("Reader destination changed during rollback.")
         if os.path.lexists(backup):
             # Copied beside the link first, so the rename stays on one volume.
             if os.path.lexists(staged):
@@ -378,11 +444,14 @@ ln -sfn "$BUNDLED_READER" "$LINK_STAGE"
 OLD_CACHE=''
 OLD_CACHE="$(cache_step prepare)"
 
+mutated=0
 previous_pid=''
 swap() {
+ preflight || return 1
  previous_pid="$(loaded_pid)"
  if (( was_loaded )); then stop_agent || return 1; fi
- stop_ui
+ stop_ui && preflight || return 1
+ mutated=1
  rm -rf "$APP" || return 1
  mv "$NEW_APP" "$APP" || return 1
  cp "${STAGE}/agent.plist" "$PLIST" || return 1
@@ -394,12 +463,20 @@ swap() {
 
 restore() {
  local ok=1
+ preflight || { print -u2 "Recovery retained in $RECOVERY"; return 1; }
+ if (( ! mutated )); then
+  if (( was_loaded )) && [[ -z "$(loaded_program)" && "$previous_program" == "$LAUNCHER" ]]; then
+   launchctl bootstrap "$DOMAIN" "$RECOVERY/restart.plist" || { print -u2 "Recovery retained in $RECOVERY"; return 1; }
+  fi
+  rm -rf "$RECOVERY"
+  return 0
+ fi
  # The previous job may have left launchd but still be exiting; never replace files under it.
  if { [[ -n "$(loaded_program)" ]] && ! stop_agent; } || { [[ -n "$previous_pid" ]] && kill -0 "$previous_pid" 2>/dev/null; }; then
   print -u2 "Could not stop ${LABEL}; the previous install's files are kept in ${RECOVERY} (previous.app, previous.plist, restart.plist)."
   return
  fi
- stop_ui
+ stop_ui && preflight || { print -u2 "Recovery retained in $RECOVERY"; return 1; }
  # Undo exactly what the cache step recorded (link, imported files, marker), so the next install imports again.
  cache_step undo || ok=0
  rm -rf "$APP" || ok=0

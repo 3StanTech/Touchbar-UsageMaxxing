@@ -131,9 +131,35 @@ cases, expected = [], []
 
 
 def gap(name, scheduled, windows=None, **changes):
-    row = {'case': name, 'now': now, 'active_age': 180, 'authorized': True, 'windows': windows or []}
+    row = {'case': name, 'now': now, 'active_age': 180, 'authorized': True, 'windows': [base] if windows is None else windows}
     row.update(changes); cases.append(row); expected.append(scheduled)
 
+
+# Real receipt provenance before a gap. Only activeAccount is known.
+native = dict(base, percent=90, account=None, activeAccount=base['account'],
+              basis='unverified_native_receipt', acquired=None)
+def monitor_step(seconds, windows, active=180):
+    return dict(case=str(seconds), now=now+seconds, active_age=active, authorized=True, windows=windows)
+
+trusted = dict(base, percent=89, acquired=now)
+r, history = run('monitoring-rules', {'cases': [
+    monitor_step(0, [trusted]), monitor_step(15, [native]), monitor_step(181, [native]),
+    monitor_step(183, [], 0), monitor_step(364, [trusted]),
+    monitor_step(365, [dict(native, activeAccount='another-account')])]}, 'native-before-gap')
+check('native receipt preserves trusted evidence until a confirmed account change',
+      history and [len(row['scheduled']) for row in history] == [0,0,1,0,0,0]
+      and history[1]['ledger']['readings']['claude/five_hour']['percent'] == 89
+      and not history[-1]['ledger']['readings'], r.stderr or history)
+
+for permission_first in (True, False):
+    first = monitor_step(181, [] if permission_first else [trusted])
+    first['authorized'] = permission_first
+    r, history = run('monitoring-rules', {'seed': {'version': 1, 'scheduled': {}}, 'cases': [
+        monitor_step(0, [trusted]), first, monitor_step(182, [trusted]),
+        monitor_step(183, []), monitor_step(364, [trusted])]}, f'startup-{permission_first}')
+    check(f'gap waits for permission and resolved card, survives restart (permission first={permission_first})',
+          history and [len(row['scheduled']) for row in history] == [0, 0, 1, 0, 0]
+          and history[3]['ledger']['episodes']['claude']['sent'], r.stderr or history)
 
 gap('179.999 active grace', 0, [base], active_age=179.999)
 gap('denied permission', 0, authorized=False)
@@ -543,7 +569,7 @@ t = tiles('worst case: all three stale')
 check('tiles: all-stale worst case fits; Claude and Codex keep their names',
       t != {} and all(x['fits'] and x['level'] <= 4 for x in t.values())
       and t['claude']['name_shown'] and t['codex']['name_shown'] and t['grok']['name_shown'] == GROK_STALE_KEEPS_NAME
-      and text(t['grok']['right']) == '73% ↻' and t['grok']['level'] == 2, t)
+      and text(t['grok']['right']) == '72% ↻' and t['grok']['level'] == 2, t)
 
 
 def page(name):
@@ -553,16 +579,16 @@ def page(name):
 codex_card = typical['codex']
 p = page('codex page')
 check('Codex page shows both resets at the fixture times',
-      p != {} and 'resets ' + clock(codex_card['five_hour']['resets_at']) in p['texts'] and '(1h 10m)' in p['texts']
-      and p['texts'][-1] == 'resets ' + time.strftime('%a %b ', time.localtime(codex_card['seven_day']['resets_at']))
+      p != {} and clock(codex_card['five_hour']['resets_at']) in p['texts'] and '1h 10m left' in p['texts']
+      and p['texts'][-1] == time.strftime('%a %b ', time.localtime(codex_card['seven_day']['resets_at']))
       + str(time.localtime(codex_card['seven_day']['resets_at']).tm_mday) + ', ' + clock(codex_card['seven_day']['resets_at'])
       and p['bar'] == 17 and p['bar_width'] > 60, p)
 claude_card = typical['week']
 p = page('claude page')
 check('S6: Claude page mirrors Codex: 5H segments, percent, reset clock and countdown, 7D bar and weekly reset date',
-      p != {} and p['lead'][:3] == ['5H', '[segments]', '51%'] and 'resets ' + clock(claude_card['five_hour']['resets_at']) in p['texts']
-      and '(51m)' in p['texts'] and p['lead'][-1] == '7D' and p['bar'] == 30 and p['after'][0] == '30%'
-      and p['texts'][-1] == 'resets ' + time.strftime('%a %b ', time.localtime(WEEK_RESET)) + str(time.localtime(WEEK_RESET).tm_mday)
+      p != {} and p['lead'][:3] == ['5H', '[segments]', '51%'] and clock(claude_card['five_hour']['resets_at']) in p['texts']
+      and '51m left' in p['texts'] and p['lead'][-1] == '7D' and p['bar'] == 30 and p['after'][0] == '30%'
+      and p['texts'][-1] == time.strftime('%a %b ', time.localtime(WEEK_RESET)) + str(time.localtime(WEEK_RESET).tm_mday)
       + ', ' + clock(WEEK_RESET) and p['bar_width'] > 60, p)
 p = page('claude page at pace 120')
 check('S6: Claude page at pace 120 shows a 100 s old reading undimmed, with no age',

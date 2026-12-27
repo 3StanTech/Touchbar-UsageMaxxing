@@ -44,6 +44,18 @@ def contracts():
   x=f.command('claude',payload=native)['week'];stamp=x['five_hour']['fetched_at'];observed=x['five_hour']['observed_at'];x=f.command('claude',payload=native)['week']
   assert stamp is None and x['five_hour']['fetched_at'] is None and x['five_hour']['observed_at']>=observed and not x['five_hour']['is_fresh'];passed('native replay has receipt but no invented measurement freshness')
   f.cfg['claude_credentials']=[{'accessToken':'synthetic-primary'}];f.config.write_text(json.dumps(f.cfg));f.reset();x=f.command('claude')['week'];cp=f.cache/'statusline-claude-weekly.json'
+  for field,invalid in [('five_hour_freshness_basis',[]),('five_hour_reading_source',[]),('five_hour_fetched_at',float('inf'))]:
+   saved=cp.read_text()
+   cp.write_text(json.dumps({**json.loads(saved),field:invalid}))
+   card=f.command('claude',only=True)['week']
+   assert not card['five_hour']['is_fresh'] and card['seven_day']['is_fresh']
+   cp.write_text(saved)
+  for field,invalid in [('five_hour_percent',True),('five_hour_end',iso(time.time()+8*86400))]:
+   cp.write_text(json.dumps({**json.loads(saved),field:invalid}))
+   card=f.command('claude',only=True)['week']
+   assert card['five_hour']['pct'] is None and card['seven_day']['is_fresh']
+   cp.write_text(saved)
+  passed('malformed window fields leave the peer readable in strict JSON')
   for invalid in [time.time()+300,'malformed',None,float('inf')]:
    d=json.loads(cp.read_text());d['five_hour_fetched_at']=invalid;cp.write_text(json.dumps(d));x=f.command('claude',only=True)['week'];assert not x['five_hour']['is_fresh'];passed(f'future/malformed timestamp {str(invalid)} suppressed')
   d=json.loads(cp.read_text());d['five_hour_end']='malformed';cp.write_text(json.dumps(d));assert not f.command('claude',only=True)['week']['five_hour']['is_fresh'];passed('malformed reset suppresses freshness')

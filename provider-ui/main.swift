@@ -242,6 +242,8 @@ private struct Provider {
     var signInConfigured = true
     var products: ProductUsage? = nil
     var loading = false
+    var resolved = false
+    var activeAccount: String?
 
     var weeklyOnly: Bool { name == "Grok" }
     var windows: [(String, Meter)] { weeklyOnly ? [("weekly", week)] : [("5-hour", five), ("weekly", week)] }
@@ -364,6 +366,8 @@ private let stripHeight: CGFloat = 30
 private let weekSeconds: TimeInterval = 7 * 86400
 private let limitRed = NSColor(srgbRed: 1.0, green: 0.27, blue: 0.23, alpha: 1)
 private let staleAmber = NSColor(srgbRed: 1.0, green: 0.80, blue: 0.0, alpha: 1)
+private let fiveTimer = NSColor(srgbRed: 216.0/255, green: 218.0/255, blue: 222.0/255, alpha: 1)
+private let weekTimer = NSColor(srgbRed: 187.0/255, green: 192.0/255, blue: 200.0/255, alpha: 1)
 private let dimWhite = NSColor.white.withAlphaComponent(0.62)
 private let faintWhite = NSColor.white.withAlphaComponent(0.42)
 private let freshRing = NSColor(srgbRed: 0.36, green: 0.79, blue: 0.65, alpha: 1)
@@ -455,6 +459,10 @@ private func textWidth(_ text: String, _ font: NSFont, kern: CGFloat = 0) -> CGF
 
 private func percentText(_ meter: Meter) -> String {
     meter.pct.map { String(format: "%.0f%%", $0.rounded()) } ?? "—"
+}
+
+private func weeklyPercent(_ meter: Meter) -> String {
+    meter.pct.map { "\(Int($0.rounded(.down)))%" } ?? "—"
 }
 
 private func exactPercent(_ pct: Double?) -> String {
@@ -610,7 +618,7 @@ private func tileLeftParts(_ provider: Provider, level: Int, now: TimeInterval) 
     if age != nil, !shared {
         parts.append(staleMark)
     } else if age == nil, let left = countdown(to: five.resetsAt, now: now) ?? (five.end.isEmpty ? nil : five.end) {
-        parts.append(TilePart(text: " " + left, style: .time, color: dimWhite, tone: "dim"))
+        parts.append(TilePart(text: " " + left, style: .time, color: fiveTimer, tone: "dim"))
     }
     return parts
 }
@@ -630,7 +638,7 @@ private func weeklyLeftLabel(_ week: Meter, now: TimeInterval) -> String {
 private func tileRightParts(_ provider: Provider, week: Meter, level: Int, now: TimeInterval) -> [TilePart] {
     let age = windowAgeLabel(week, interval: provider.pollInterval, now: now)
     var parts: [TilePart] = []
-    if level < 1 { parts.append(TilePart(text: weeklyLeftLabel(week, now: now) + " ", style: .label, color: faintWhite, tone: "faint", dim: age != nil)) }
+    if level < 1 { parts.append(TilePart(text: weeklyLeftLabel(week, now: now) + " ", style: .label, color: age == nil ? weekTimer : faintWhite, tone: "faint", dim: age != nil)) }
     if let pct = week.pct {
         if pct >= 100, !provider.weeklyOnly, age == nil {
             let reset = weeklyResetText(week)
@@ -638,7 +646,7 @@ private func tileRightParts(_ provider: Provider, week: Meter, level: Int, now: 
             parts.append(TilePart(text: "Limit", style: .limit, color: limitRed, tone: "limit"))
             if !shown.isEmpty { parts.append(TilePart(text: " " + shown, style: .time, color: dimWhite, tone: "dim")) }
         } else {
-            parts.append(TilePart(text: provider.weeklyOnly && level < 2 ? tilePercent(pct) : percentText(week), style: .number,
+            parts.append(TilePart(text: provider.weeklyOnly && level < 2 ? tilePercent(pct) : weeklyPercent(week), style: .number,
                                   color: week.color, tone: "usage", dim: age != nil))
         }
     } else {
@@ -725,7 +733,7 @@ private func pageModel(_ key: String, _ provider: Provider, width: CGFloat, now:
     page.barColor = week.color
     page.barDim = weekAge != nil
     page.notch = week.pct == nil ? nil : elapsedFraction(week, now: now)
-    let weekText = week.pct == nil ? "—" : (provider.weeklyOnly ? exactPercent(week.pct) : percentText(week))
+    let weekText = week.pct == nil ? "—" : (provider.weeklyOnly ? exactPercent(week.pct) : weeklyPercent(week))
     let weekPart = TilePart(text: weekText, style: .number, color: week.pct == nil ? dimWhite : week.color,
                             tone: week.pct == nil ? "dim" : "usage", dim: weekAge != nil)
     let resets = week.resetsAt.map {
@@ -735,22 +743,35 @@ private func pageModel(_ key: String, _ provider: Provider, width: CGFloat, now:
         // Claude and Codex: both resets as clock times.
         let five = provider.five
         let fiveAge = windowAgeLabel(five, interval: provider.pollInterval, now: now)
-        page.lead = [TilePart(text: "5H", style: .label, color: faintWhite, tone: "faint", gap: 6),
+        page.lead = [TilePart(text: "5H", style: .label, color: dimWhite, tone: "dim", gap: 6),
                      .segments(five, dim: fiveAge != nil, gap: 5),
                      TilePart(text: percentText(five), style: .number, color: five.pct == nil ? dimWhite : five.color,
                               tone: five.pct == nil ? "dim" : "usage", dim: fiveAge != nil, gap: 5)]
         if let fiveAge { page.lead.append(TilePart(text: fiveAge, style: .time, color: staleAmber, tone: "amber", gap: 4)) }
+        let fiveLeft = page.lead.count
         if let reset = five.resetsAt {
-            page.lead.append(TilePart(text: "resets " + clockFormatter.string(from: Date(timeIntervalSince1970: reset)),
-                                      style: .time, color: dimWhite, tone: "dim", gap: 4))
-            if let left = countdown(to: reset, now: now) {
-                page.lead.append(TilePart(text: "(\(left))", style: .time, color: faintWhite, tone: "faint"))
+            if reset > now, let left = countdown(to: reset, now: now) {
+                page.lead.append(TilePart(text: left + " left", style: .time, color: .white, tone: "white", gap: 6))
             }
+            page.lead.append(TilePart(text: clockFormatter.string(from: Date(timeIntervalSince1970: reset)),
+                                      style: .time, color: dimWhite, tone: "dim"))
         }
-        page.lead += [.separator, TilePart(text: "7D", style: .label, color: faintWhite, tone: "faint", gap: 6)]
+        page.lead += [.separator, TilePart(text: "7D", style: .label, color: dimWhite, tone: "dim", gap: 6)]
         page.after = [TilePart(text: weekPart.text, style: .number, color: weekPart.color, tone: weekPart.tone, dim: weekPart.dim, gap: 6)]
         if let weekAge { page.after.append(TilePart(text: weekAge, style: .time, color: staleAmber, tone: "amber", gap: 6)) }
-        if let resets { page.after.append(resets) }
+        if let reset = week.resetsAt {
+            page.after.append(TilePart(text: resetDateFormatter.string(from: Date(timeIntervalSince1970: reset)),
+                                       style: .time, color: dimWhite, tone: "dim"))
+            if reset > now {
+                let relative = TilePart(text: weeklyLeftLabel(week, now: now) + " left", style: .time, color: .white, tone: "white", gap: 6)
+                if pageBarWidth(page, width: width, fonts: fonts) >= 60 + relative.width(fonts) {
+                    page.after.insert(relative, at: page.after.count - 1)
+                }
+            }
+        }
+        if (five.resetsAt ?? 0) > now, pageBarWidth(page, width: width, fonts: fonts) < 60 {
+            page.lead.remove(at: fiveLeft)
+        }
         return page
     }
     // Grok: the weekly total with Grok Bot's share inside the fill and the other products after it.
@@ -1240,7 +1261,7 @@ private final class UsageStripView: NSView {
             if fill > 0 {
                 let width = rect.width * CGFloat(fill)
                 let alpha: CGFloat = model.stale ? 0.5 : 1
-                model.color.withAlphaComponent(0.30 * alpha).setFill()
+                model.color.withAlphaComponent(0.16 * alpha).setFill()
                 NSRect(x: rect.minX, y: rect.minY, width: width, height: rect.height).fill(using: .sourceOver)
                 model.color.withAlphaComponent(0.95 * alpha).setFill()
                 NSRect(x: rect.minX, y: rect.minY + 1, width: width, height: 2).fill(using: .sourceOver)
@@ -1466,7 +1487,7 @@ nonisolated private func runOutput(_ executable: String, _ arguments: [String], 
 }
 
 @MainActor
-final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
+final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDelegate {
     private let lifecycle: UIRuntime
     private var lifecycleObserver: NSObjectProtocol?
     #if PROVIDER_TEST
@@ -1512,6 +1533,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     #endif
     private var cacheReady = false
     private var inFlight: Set<String> = []
+    private var rechecking = Set<String>()
     private struct TapRefresh {
         var requirements: [String: TapRequirement]
         var failures: [String] = []
@@ -1749,6 +1771,12 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
             // Logged once the PNG is written, with the presentation the shared drawing path used.
             event(written ? "snapshot" : "snapshot-failed", detail: "\(name) shows=\(view.drawnPresentation)")
         }
+        else if row["openMenu"] as? Bool == true {
+            let menu = usageMenu()
+            defer { healthItems.removeAll() }
+            menu.delegate?.menuNeedsUpdate?(menu)
+            event("menu-open", detail: healthItems.map { $0.title }.joined(separator: " | "))
+        }
         else if row["health"] as? Bool == true, let view = usageView {
             let now = Date().timeIntervalSince1970
             event("health", detail: usageProviders.map { healthDescription(view[slotKey($0)], now: now) }.joined(separator: " | "))
@@ -1762,7 +1790,17 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.title = "Usage"
         item.button?.toolTip = "Usage Touch Bar"
+        item.menu = usageMenu()
+        statusItem = item
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        updateHealth()
+    }
+
+    private func usageMenu() -> NSMenu {
         let menu = NSMenu()
+        menu.delegate = self
         for name in usageProviders.map({ $0.capitalized }) {
             let row = NSMenuItem(title: "\(name): waiting for usage", action: nil, keyEquivalent: "")
             row.isEnabled = false
@@ -1779,8 +1817,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         menu.addItem(withTitle: "Hide Touch Bar overlay", action: #selector(hideBar), keyEquivalent: "h")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        item.menu = menu
-        statusItem = item
+        return menu
     }
 
     private func wireStrip(_ view: UsageStripView) {
@@ -1935,6 +1972,22 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         #endif
     }
 
+    private func recheckJoinedTap(_ provider: String) {
+        guard rechecking.insert(provider).inserted else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self else { return }
+            self.rechecking.remove(provider)
+            let waiting = self.taps.values.compactMap { $0.requirements[provider] }.filter { $0.externalAttempt }
+            guard !waiting.isEmpty else { return }
+            if self.inFlight.contains(provider) {
+                self.recheckJoinedTap(provider)
+                return
+            }
+            let baseline = waiting.map { $0.lastCompleted?.timeIntervalSince1970 ?? 0 }.max() ?? 0
+            self.refreshProvider(provider, reason: "manual", joinAfter: baseline)
+        }
+    }
+
     private func resolveTaps(_ provider: String, row: Provider?, fromCache: Bool = false) {
         for sequence in taps.keys.sorted() {
             guard var requirement = taps[sequence]?.requirements[provider] else { continue }
@@ -1946,6 +1999,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
                 continue
             }
             if !fromCache, row?.deferredBy == "fetch_in_progress" {
+                recheckJoinedTap(provider)
                 requirement.externalAttempt = true
                 if let start = row?.attemptStartedAt, start > (row?.lastAttemptAt ?? .distantPast) {
                     requirement.earliest = start
@@ -1964,6 +2018,9 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
                     settleTap(sequence, provider, stale: nil)
                     continue
                 }
+            }
+            if !fromCache, row?.requestReason == "manual", row?.deferredBy != "fetch_in_progress" {
+                requirement.externalAttempt = false
             }
             if requirement.externalAttempt {
                 if row != nil {
@@ -2148,11 +2205,11 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
 
     private func evaluateWarnings() {
         guard let view = usageView else { return }
-        let windows = [view.claude, view.codex].flatMap { row in
+        let windows = [view.claude, view.codex].filter { $0.resolved }.flatMap { row in
             [("five_hour", row.five), ("seven_day", row.week)].map { kind, meter in
                 UsageWarningWindow(provider: row.name.lowercased(), kind: kind, percent: meter.pct, reset: meter.resetsAt,
                     acquired: meter.fetchedAt?.timeIntervalSince1970, basis: meter.freshnessBasis, interval: row.pollInterval,
-                    fresh: meter.isFresh, account: meter.warningAccount)
+                    fresh: meter.isFresh, account: meter.warningAccount, activeAccount: row.activeAccount)
             }
         }
         let retries = Dictionary(uniqueKeysWithValues: [view.claude, view.codex].compactMap { row -> (String, Double)? in
@@ -2373,7 +2430,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         for provider in usageProviders { refreshProvider(provider, reason: reason, whilePaused: whilePaused) }
     }
 
-    private func refreshProvider(_ provider: String, reason: String, whilePaused: Bool = false) {
+    private func refreshProvider(_ provider: String, reason: String, whilePaused: Bool = false, joinAfter: Double? = nil) {
         // Idle pauses automatic acquisition only; manual Refresh and an explicit Show still read.
         if paused && reason != "manual" && !whilePaused { return }
         if paused, whilePaused, !cacheReady || inFlight.contains(provider) { pendingWhilePaused.insert(provider) }
@@ -2395,7 +2452,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         event("refresh-start", provider: provider, detail: reason)
         countLaunch()
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let output = Self.readSlots(provider: provider, reason: reason)
+            let output = Self.readSlots(provider: provider, reason: reason, joinAfter: joinAfter)
             let slots = output?.slots
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -2476,9 +2533,10 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         var desktopPending = false
     }
 
-    nonisolated private static func readSlots(provider selected: String, reason: String, cacheOnly: Bool = false) -> ReaderOutput? {
+    nonisolated private static func readSlots(provider selected: String, reason: String, cacheOnly: Bool = false, joinAfter: Double? = nil) -> ReaderOutput? {
         var arguments = ["--format", "slots", "--provider", selected, "--refresh-reason", reason]
         if cacheOnly { arguments.append("--cache-only") }
+        if let joinAfter { arguments += ["--join-after", String(joinAfter)] }
         #if PROVIDER_TEST
         arguments += ["--test-config", Runtime.config]
         #endif
@@ -2522,7 +2580,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
             readAt: row["read_at"] as? TimeInterval,
             signInChanged: row["sign_in_changed"] as? Bool ?? false,
             signInConfigured: row["sign_in_configured"] as? Bool ?? true,
-            products: productUsage(row["products"])
+            products: productUsage(row["products"]), resolved: true, activeAccount: row["active_account"] as? String
         )
     }
 

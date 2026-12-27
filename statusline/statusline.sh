@@ -83,6 +83,7 @@ TEST_CONFIG_PATH = None
 REFRESH_REASON = "automatic"
 REQUESTS: dict = {}  # per-provider outcome of this call's acquisition request
 CACHE_ONLY = False
+JOIN_AFTER = None
 SELECTED_PROVIDER = "all"
 OPERATION_END = None
 ATTEMPT = {}
@@ -583,7 +584,10 @@ def grok_weekly_snapshot(home: Path, *, terminal: bool = False, trigger: str = "
         current_token, current_expiry = grok_sign_in(home)
         if current_token != token or not grok_token_eligible(current_expiry, terminal=True):
             return {}
-        return {**cached, **account, "percent": cached.get("terminal_percent"),
+        # Capture measured weekly provenance before substituting legacy fields.
+        measured = (not cached.get("partial") and cached.get("percent") is not None
+                    and cached.get("seven_day_fetched_at") is not None and cached.get("period_end") is not None)
+        return {**cached, **account, "terminal_weekly": measured, "percent": cached.get("terminal_percent"),
                 "period_end": cached.get("terminal_period_end")}
     return {**cached, "read_at": read_at, "sign_in_changed": changed}
 
@@ -641,7 +645,7 @@ def codex_window_fields(window: dict | None) -> tuple[float | None, str | None]:
     if not isinstance(window, dict): return None, None
     pct = number(window.get("used_percent"), None)
     if pct is None or isinstance(window.get("used_percent"), bool) or not 0 <= pct <= 100: return None, None
-    end = period_end_iso(window.get("reset_at"))
+    end = period_end_iso(window.get("reset_at"), window_seconds(window))
     return (pct, end) if end is not None else (None, None)
 
 
@@ -995,7 +999,7 @@ def read_codex_app_server(command, account, *, env=None):
                     duration = row["windowDurationMins"]
                     if duration in windows:
                         return None
-                    windows[duration] = codex_window_fields({"used_percent": row.get("usedPercent"), "reset_at": row.get("resetsAt")})
+                    windows[duration] = codex_window_fields({"used_percent": row.get("usedPercent"), "reset_at": row.get("resetsAt"), "limit_window_seconds": duration * 60})
             five, five_end = windows.get(300, (None, None))
             week, week_end = windows.get(10080, (None, None))
             if five is None or week is None:
@@ -1073,6 +1077,12 @@ def number(raw, default=0.0):
     except (ValueError, TypeError, OverflowError): return default
 
 
+def within_horizon(snap, window, end, now):
+    acquired = number(snap.get(window + "_fetched_at"))
+    reference = acquired if 0 < acquired <= now else now
+    return end is None or end.timestamp() <= reference + WINDOW_DURATION[window] + 1
+
+
 def window_fresh(snap, window, limit, now=None):
     """A measured, unexpired window at most `limit` seconds old."""
     now = time.time() if now is None else now
@@ -1080,7 +1090,9 @@ def window_fresh(snap, window, limit, now=None):
     stamp = number(snap.get(window + "_fetched_at"))
     end = parse_expiry(snap.get(end_key))
     pct = number(snap.get(pct_key), None)
-    return (pct is not None and not isinstance(snap.get(pct_key), bool) and 0 <= pct <= 100 and snap.get(window + "_freshness_basis") in ACQUISITION_BASES
+    return (pct is not None and not isinstance(snap.get(pct_key), bool) and 0 <= pct <= 100 and isinstance(snap.get(window + "_freshness_basis"), str)
+            and snap[window + "_freshness_basis"] in ACQUISITION_BASES
+            and within_horizon(snap, window, end, now)
             and stamp > 0 and 0 <= now - stamp <= limit
             and (end.timestamp() > now if end is not None else snap.get(window + "_freshness_basis") == "desktop_acquisition"))
 
@@ -1162,7 +1174,7 @@ def merge_acquisition(path, fresh, started, still_bound=None):
                     and current.get(window + "_reading_source") == "claude_native"
                     and number(current.get(window + "_observed_at")) >= started):
                 continue
-            if number(current.get(window + "_fetched_at")) > number(fresh.get(window + "_fetched_at")):
+            if number(fresh.get(window + "_fetched_at")) < number(current.get(window + "_fetched_at")) <= time.time():
                 continue
             for key in keys:
                 current[key] = fresh.get(key)
@@ -1348,6 +1360,12 @@ def provider_snapshot(name: str, fetch, *, credential_binding: str | None = None
         cached = read_json(path) or {}
         meta_path = path.with_name(path.name + ".refresh.json")
         meta = trusted_server_retry(read_json(meta_path) or {})
+        # Recheck under the same lock as acquisition so a completion racing a
+        # manual tap never starts a second request after the floor expires.
+        if REFRESH_REASON == "manual" and JOIN_AFTER is not None:
+            attempts = recorded_attempts(meta)
+            if attempts and number(attempts[-1].get("completed_at")) > JOIN_AFTER:
+                return cached
         # A replacement sign-in gets its own local budget. Keep the actual
         # snapshot until an acquisition succeeds, including unbound TUI data.
         raw_cached = cached
@@ -1797,7 +1815,7 @@ def merge_desktop_samples(path, history, binding, samples, desktop_present):
         if window not in samples:
             continue
         stamp, value = samples[window]
-        if stamp <= number(current.get(window + "_fetched_at")):
+        if stamp <= number(current.get(window + "_fetched_at")) <= now:
             continue
         end = parse_expiry(current.get(end_key))
         reset_anchor = number(current.get(window + "_reset_acquired_at"))
@@ -2130,7 +2148,7 @@ def claude_api_get(token: str) -> tuple[dict | None, int | None, int]:
     return (payload if isinstance(payload, dict) else None), 200, 0
 
 
-def period_end_iso(raw) -> str | None:
+def reset_date(raw) -> datetime | None:
     try:
         if isinstance(raw, bool): return None
         if isinstance(raw, (int, float)) and math.isfinite(raw):
@@ -2139,11 +2157,18 @@ def period_end_iso(raw) -> str | None:
             end = datetime.fromtimestamp(val, tz=timezone.utc)
         else:
             end = parse_expiry(raw)
-        # Admit only complete, still-usable windows; malformed reports must not
-        # replace a useful cache entry or its original acquisition timestamp.
-        return end.isoformat() if end is not None and end.timestamp() > time.time() else None
+        return end
     except (ValueError, OverflowError, OSError):
         return None
+
+
+def period_end_iso(raw, duration=None) -> str | None:
+    end = reset_date(raw)
+    if end is None:
+        return None
+    left = end.timestamp() - time.time()
+    return end.isoformat() if left > 0 and (duration is None or left <= duration + 1) else None
+
 
 def usage_window_percent(window) -> float | None:
     if not isinstance(window, dict):
@@ -2156,7 +2181,7 @@ def usage_window_percent(window) -> float | None:
     try:
         pct = float(raw)
         return pct if not isinstance(raw, bool) and math.isfinite(pct) and 0 <= pct <= 100 else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -2171,7 +2196,7 @@ def claude_windows_snapshot(limits: dict, *, trusted: bool = False, binding=None
             if trusted:
                 ATTEMPT.setdefault("window_reasons", {})[src] = "missing_window" if window is None else "invalid_percent"
             continue
-        end = period_end_iso(window.get("resets_at") or window.get("resetsAt"))
+        end = period_end_iso(window.get("resets_at") or window.get("resetsAt"), WINDOW_DURATION[src])
         if end is None:
             if trusted:
                 ATTEMPT.setdefault("window_reasons", {})[src] = "invalid_or_ended_reset"
@@ -2280,7 +2305,8 @@ def fetch_claude_weekly() -> dict | None:
 def claude_weekly_snapshot(trigger: str) -> dict | None:
     # A status-line clock tick must obey the same usage polling budget as the
     # Touch Bar. Explicit manual refresh already has its own bounded path.
-    return provider_snapshot("claude", fetch_claude_weekly)
+    snap = provider_snapshot("claude", fetch_claude_weekly)
+    return account_view(snap, CLAUDE_ACTIVE_ACCOUNT) if snap else None
 
 
 PARTIAL = " ▏▎▍▌▋▊▉█"
@@ -2298,11 +2324,11 @@ def bar(pct: float, width: int = BAR_WIDTH) -> str:
     return "".join(cells)
 
 
-def bar_color(pct: float) -> str:
+def bar_color(pct: float, *, weekly: bool = False) -> str:
     """Usage remaining-to-limit: high used is bad (red), low is good (green)."""
     if pct >= 80:
         return "31"
-    if pct >= 50:
+    if pct >= (70 if weekly else 50):
         return "33"
     return "32"
 
@@ -2352,22 +2378,19 @@ def fmt_local_day_hm(end: datetime) -> str:
 
 
 def fmt_reset(end_raw) -> str | None:
-    end = None
-    remaining = None
-    if isinstance(end_raw, (int, float)):
-        remaining = int(end_raw - time.time())
-        end = datetime.fromtimestamp(float(end_raw), tz=timezone.utc)
-    elif isinstance(end_raw, str) and end_raw:
-        end = parse_expiry(end_raw)
-        if end is not None:
-            remaining = int((end - datetime.now(timezone.utc)).total_seconds())
-    if remaining is None:
+    end = reset_date(end_raw)
+    if end is None:
         return None
-    clock = fmt_local_clock(end) if end is not None else None
+    remaining = int(end.timestamp() - time.time())
+    clock = fmt_local_clock(end)
     left = fmt_reset_seconds(remaining)
     if clock:
         return f"{left} · {clock}"
     return left
+
+
+def whole_percent(pct: float, *, weekly: bool) -> str:
+    return str(math.floor(pct)) if weekly else f"{pct:.0f}"
 
 
 def usage_bar_text(
@@ -2375,11 +2398,12 @@ def usage_bar_text(
     pct: float | None,
     reset: str | None,
     remaining: bool = False,
+    *, weekly: bool = False,
 ) -> str:
     if pct is None:
         return f"{label} —"
-    color = remaining_bar_color(pct) if remaining else bar_color(pct)
-    shown = f"{pct:.0f}" if pct >= 10 else f"{pct:.1f}"
+    color = remaining_bar_color(pct) if remaining else bar_color(pct, weekly=weekly)
+    shown = whole_percent(pct, weekly=weekly) if pct >= 10 else f"{pct:.1f}"
     parts = [
         f"\033[{color}m{bar(pct)}\033[0m",
         f"\033[{color}m{shown}%\033[0m",
@@ -2396,7 +2420,7 @@ def weekly_segment(snap: dict | None) -> str:
         pct = float(snap["percent"])
     except (KeyError, TypeError, ValueError):
         return usage_bar_text("week", None, None)
-    return usage_bar_text("week", pct, fmt_reset(snap.get("period_end")))
+    return usage_bar_text("week", pct, fmt_reset(snap.get("period_end")), weekly=bool(snap.get("terminal_weekly")))
 
 
 def fmt_local_date(end: datetime) -> str:
@@ -2454,7 +2478,7 @@ def claude_bar(label: str, pct, end_raw) -> str:
         shown = float(pct) if pct is not None else None
     except (TypeError, ValueError):
         shown = None
-    return usage_bar_text(label, shown, fmt_reset(end_raw))
+    return usage_bar_text(label, shown, fmt_reset(end_raw), weekly=label == "7d")
 
 
 def claude_usage_segments(payload: dict) -> list[str]:
@@ -2467,7 +2491,7 @@ def claude_usage_segments(payload: dict) -> list[str]:
             continue
         pct = usage_window_percent(window)
         reset = fmt_reset(window.get("resets_at") or window.get("resetsAt"))
-        bits.append(usage_bar_text(label, pct, reset))
+        bits.append(usage_bar_text(label, pct, reset, weekly=key == "seven_day"))
     return bits
 
 
@@ -2704,13 +2728,13 @@ def compact_window(
         value = float(pct)
     except (TypeError, ValueError):
         return f"{label} —", "90"
-    shown = f"{value:.0f}%"
+    shown = whole_percent(value, weekly=label == "7d") + "%"
     parts = [label, compact_bar(value, width), shown]
     if reset:
         short = compact_reset_short(end_raw)
         if short:
             parts.append(short)
-    return " ".join(parts), bar_color(value)
+    return " ".join(parts), bar_color(value, weekly=label == "7d")
 
 
 def compact_pair(name: str, snap: dict | None) -> tuple[str, str]:
@@ -2806,7 +2830,7 @@ def compact_session(payload: dict, home: Path) -> tuple[str, str] | None:
 def collect_compact(payload: dict, home: Path, trigger: str) -> list[tuple[str, str, str]]:
     remember_claude_limits(payload.get("rate_limits"), payload)
     claude_snap = claude_weekly_snapshot(trigger)
-    codex_snap = codex_weekly_snapshot(home, trigger)
+    codex_snap = account_view(codex_weekly_snapshot(home, trigger) or {}, None)
     items: list[tuple[str, str, str]] = []
     week = compact_pair("Claude", claude_snap)
     if week:
@@ -2842,7 +2866,7 @@ def btt_rgba(color: str, *, background: bool = False) -> str:
     return f"{r},{g},{b},255"
 
 
-def touch_meter(pct_raw, end_raw, *, when: str, grok_weekly: bool = False) -> dict:
+def touch_meter(pct_raw, end_raw, *, when: str, weekly: bool = False, grok_weekly: bool = False) -> dict:
     """Keep the last peer reading while a reset awaits a new window."""
     end = parse_expiry(end_raw) if isinstance(end_raw, str) else None
     try:
@@ -2867,8 +2891,53 @@ def touch_meter(pct_raw, end_raw, *, when: str, grok_weekly: bool = False) -> di
         color = "90"
     else:
         pct = max(0.0, min(100.0, pct))
-        color = bar_color(pct)
+        color = bar_color(pct, weekly=weekly)
     return {"pct": pct, "end": label, "resets_at": resets_at, "color": btt_rgba(color), "expired": expired}
+
+
+def account_view(snapshot, binding):
+    snap = snapshot.copy()
+    snap["active_account"] = binding
+    for window, pct_key, end_key in WINDOW_FIELDS:
+        previous = snap.get(window + "_account")
+        invalid = (isinstance(snap.get(pct_key), bool) or
+                   (snap.get(pct_key) is not None and number(snap[pct_key], None) is None) or
+                   not within_horizon(snap, window, parse_expiry(snap.get(end_key)), time.time()))
+        if invalid or (previous and binding and previous != binding):
+            for key in window_keys(window, pct_key, end_key):
+                snap.pop(key, None)
+    return snap
+
+
+def grok_display(snap, meta):
+    if snap.get("sign_in_unavailable"):
+        meta = grok_server_backoff(meta)
+    else:
+        cached = {} if snap.get("sign_in_changed") else snap
+        meta = grok_refresh_state(meta, cached, snap.get("credential_binding"))
+        # A reader can see a new snapshot just before its refresh metadata
+        # is updated. The snapshot owns partial state and its measurement.
+        last_failure = meta.get("last_failure")
+        failed_at = number(last_failure.get("at")) if isinstance(last_failure, dict) else 0
+        if number(snap.get("reading_at")) > max(failed_at, number(meta.get("error_at"))):
+            meta = {k: v for k, v in meta.items() if k not in ("error", "retry_at", "current_failure")}
+        if snap.get("partial") and not meta.get("current_failure"):
+            meta = {**meta, "current_failure": "partial_response"}
+        error = meta.get("error") or snap.get("error")
+        if error in ("sign_in_expired", "access_denied"):
+            snap = {k: snap[k] for k in ("sign_in_changed",) if k in snap}
+        if error:
+            snap = {**snap, "error": error, "retry_at": meta.get("retry_at", snap.get("retry_at"))}
+    return snap, meta
+
+
+def grok_footer_snapshot(home, trigger):
+    snap = grok_weekly_snapshot(home, trigger=trigger)
+    if snap.get("sign_in_unavailable") or snap.get("sign_in_changed"):
+        return {}
+    path = grok_cache_path()
+    meta = trusted_server_retry(read_json(path.with_name(path.name + ".refresh.json")) or {})
+    return grok_display(account_view(snap, None), meta)[0]
 
 
 def touch_card(name: str, *, weekly_when: str, grok_snapshot: dict | None = None) -> dict:
@@ -2886,32 +2955,10 @@ def touch_card(name: str, *, weekly_when: str, grok_snapshot: dict | None = None
         binding = account_binding(active[1]) if active else None
     else:
         binding = CLAUDE_ACTIVE_ACCOUNT if provider == "claude" else None
-    snap["active_account"] = binding
-    for window, pct_key, end_key in WINDOW_FIELDS:
-        previous = snap.get(window + "_account")
-        if previous and binding and previous != binding:
-            for key in window_keys(window, pct_key, end_key):
-                snap.pop(key, None)
+    snap = account_view(snap, binding)
     meta = trusted_server_retry(read_json(path.with_name(path.name + ".refresh.json")) or {})
     if provider == "grok":
-        if snap.get("sign_in_unavailable"):
-            meta = grok_server_backoff(meta)
-        else:
-            cached = {} if snap.get("sign_in_changed") else snap
-            meta = grok_refresh_state(meta, cached, snap.get("credential_binding"))
-            # A reader can see a new snapshot just before its refresh metadata
-            # is updated. The snapshot owns partial state and its measurement.
-            last_failure = meta.get("last_failure")
-            failed_at = number(last_failure.get("at")) if isinstance(last_failure, dict) else 0
-            if number(snap.get("reading_at")) > max(failed_at, number(meta.get("error_at"))):
-                meta = {k: v for k, v in meta.items() if k not in ("error", "retry_at", "current_failure")}
-            if snap.get("partial") and not meta.get("current_failure"):
-                meta = {**meta, "current_failure": "partial_response"}
-            error = meta.get("error") or snap.get("error")
-            if error in ("sign_in_expired", "access_denied"):
-                snap = {k: snap[k] for k in ("sign_in_changed",) if k in snap}
-            if error:
-                snap = {**snap, "error": error, "retry_at": meta.get("retry_at", snap.get("retry_at"))}
+        snap, meta = grok_display(snap, meta)
     error = snap.get("error")
     # Reader renewal does not establish the desktop app's login state. An endpoint throttle also says nothing about inference capacity.
     # Keep the exact fetch failure available, but describe this as unavailable
@@ -2928,9 +2975,11 @@ def touch_card(name: str, *, weekly_when: str, grok_snapshot: dict | None = None
         "retry_at": snap.get("retry_at"),
         "source": snap.get("credential_source") if snap.get("source") == "usage_api" and snap.get("credential_source") else snap.get("source"),
         "five_hour": touch_meter(snap.get("five_hour_percent"), snap.get("five_hour_end"), when="clock"),
-        "seven_day": touch_meter(snap.get("percent"), snap.get("period_end"), when=weekly_when,
+        "seven_day": touch_meter(snap.get("percent"), snap.get("period_end"), when=weekly_when, weekly=True,
                                  grok_weekly=provider == "grok"),
     }
+    if provider != "grok":
+        card["active_account"] = binding
     if provider == "claude": meta = normalize_recovery(meta, snap)
     interval = poll_interval(snap, meta, provider=provider)
     card["recovery_state"] = "recovering" if provider == "claude" and recovering(meta) else "normal"
@@ -2971,11 +3020,25 @@ def touch_card(name: str, *, weekly_when: str, grok_snapshot: dict | None = None
         card[window]["warning_account"] = account if account and account == snap.get("active_account") else None
         reasons = last_attempt.get("window_reasons")
         card[window]["unavailable_reason"] = reasons.get(window) if isinstance(reasons, dict) else None
+        for field in ("reading_source", "freshness_basis"):
+            if not isinstance(card[window][field], str):
+                card[window][field] = "unknown"
+                card[window]["is_fresh"] = False
         sources.add(card[window]["reading_source"])
     card["reading_source"] = next(iter(sources)) if len(sources) == 1 else "mixed"
     if provider == "grok":
         card["products"] = grok_products(snap, card["seven_day"])
     return card
+
+
+def finite_json(value):
+    if isinstance(value, dict):
+        return {k: finite_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [finite_json(v) for v in value]
+    if type(value) in (int, float) and number(value, None) is None:
+        return None
+    return value
 
 
 def render_slots(payload: dict, home: Path, trigger: str) -> None:
@@ -3002,20 +3065,22 @@ def render_slots(payload: dict, home: Path, trigger: str) -> None:
     cards["cache_stamp"] = stamp
     if DESKTOP_PENDING[0]:
         cards["desktop_pending"] = True  # the app retries shortly
-    print(json.dumps(cards, ensure_ascii=False))
+    print(json.dumps(finite_json(cards), ensure_ascii=False, allow_nan=False))
 
 
 def configure_refresh(argv):
-    global TEST_CONFIG, TEST_CONFIG_PATH, REFRESH_REASON, CACHE_ONLY, SELECTED_PROVIDER, OS_READS_FILE
+    global TEST_CONFIG, TEST_CONFIG_PATH, REFRESH_REASON, CACHE_ONLY, SELECTED_PROVIDER, OS_READS_FILE, JOIN_AFTER
     global CLAUDE_USAGE_URL, CODEX_USAGE_URL, CREDITS_URL, SUBS_URL
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--provider", choices=["all", "claude", "codex", "grok"], default="all")
+    parser.add_argument("--join-after", type=float)
     parser.add_argument("--cache-only", action="store_true")
     parser.add_argument("--refresh-reason", choices=["automatic", "manual", "provider-start", "wake"], default="automatic")
     parser.add_argument("--test-config")
     opts, rest = parser.parse_known_args(argv)
     if not opts.test_config and any(name.startswith("USAGE_TEST_") for name in os.environ):
         raise SystemExit("USAGE_TEST_* variables are set; they are only valid with --test-config")
+    JOIN_AFTER = opts.join_after
     REFRESH_REASON, CACHE_ONLY, SELECTED_PROVIDER = opts.refresh_reason, opts.cache_only, opts.provider
     if opts.test_config:
         from urllib.parse import urlparse

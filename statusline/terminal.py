@@ -39,13 +39,13 @@ def segments(five, week, context):
             continue
         pct, reset = window
         yield label + " ", LABEL, False
-        end = reader.period_end_iso(reset)
+        end = reader.period_end_iso(reset, 604800 if label == "7d" else 18000)
         # A supplied reset in the past invalidates that window's cached usage.
         # A missing reset alone need not hide an independently reported percent.
         if (reset is not None and end is None) or type(pct) not in (float, int) or not 0 <= pct < 1000:
             yield "   —    —", LABEL, False
         else:
-            color = COLORS[reader.bar_color(pct)]
+            color = COLORS[reader.bar_color(pct, weekly=label == "7d")]
             units = min(32, round(pct * 32 / 100))
             whole, part = divmod(units, 8)
             fill = "█" * whole + (reader.PARTIAL[part] if part else "")
@@ -53,10 +53,12 @@ def segments(five, week, context):
                 yield fill, color, False
             if len(fill) < 4:
                 yield "·" * (4 - len(fill)), DIM, False
-            shown = f"{pct:.1f}" if 0 < pct < 9.95 else f"{min(999, pct):.0f}"
+            shown = f"{pct:.1f}" if 0 < pct < 9.95 else reader.whole_percent(min(999, pct), weekly=label == "7d")
             yield f" {shown:>3}%", color, True
         left = reader.compact_reset(end) if end else None
-        yield " " + (left if left and len(left) <= 5 else "—").rjust(5), CLOCK, False
+        if left and len(left) > 5:
+            left = reader.compact_reset_short(end)
+        yield " " + (left or "—").rjust(5), CLOCK, False
         yield " │ ", DIM, False
     yield "ctx ", CONTEXT, False
     yield f"{context:3.0f}%" if context is not None else "   —", BRIGHT, True
@@ -68,9 +70,7 @@ def command_line(payload):
     if reader.looks_like_grok(payload) and not reader.looks_like_claude(payload):
         # The detailed terminal mode also admits monthly and inferred usage.
         # The fixed 7d field needs the reader's measured, account-bound week.
-        snap = reader.grok_weekly_snapshot(reader.grok_home(), trigger=trigger)
-        if snap.get("sign_in_unavailable") or snap.get("sign_in_changed"):
-            snap = {}
+        snap = reader.grok_footer_snapshot(reader.grok_home(), trigger)
         return segments(None, (snap.get("percent"), snap.get("period_end")), ctx)
 
     limits = payload.get("rate_limits")

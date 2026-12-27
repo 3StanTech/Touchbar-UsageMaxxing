@@ -122,7 +122,7 @@ def windows():
 
         # Every malformed/reset boundary is run against the actual provider CLI.
         for provider, key in [('claude', 'week'), ('codex', 'codex')]:
-            invalids = ['invalid-reset', None, float('nan'), float('inf'), 10**400,
+            invalids = [time.time()+8*86400, 'invalid-reset', None, float('nan'), float('inf'), 10**400,
                         True, time.time()-1, '2020-01-01T00:00:00Z']
             for index, reset in enumerate(invalids):
                 f.reset()
